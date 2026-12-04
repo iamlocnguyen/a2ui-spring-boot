@@ -1,0 +1,40 @@
+package com.a2ui.springboot.config;
+
+import java.time.Clock;
+import java.util.Optional;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.boot.ApplicationRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.data.auditing.DateTimeProvider;
+import org.springframework.data.jpa.repository.config.EnableJpaAuditing;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+@Configuration
+@EnableJpaAuditing(dateTimeProviderRef = "auditingDateTimeProvider")
+public class JpaConfig {
+
+    @Bean
+    public Clock clock() {
+        return Clock.systemUTC();
+    }
+
+    @Bean
+    public DateTimeProvider auditingDateTimeProvider(Clock clock) {
+        return () -> Optional.of(clock.instant());
+    }
+
+    @Bean
+    public ApplicationRunner syncEnumCheckConstraints(ObjectProvider<JdbcTemplate> jdbcProvider) {
+        return args -> {
+            JdbcTemplate jdbc = jdbcProvider.getIfAvailable();
+            if (jdbc == null) {
+                return;
+            }
+            jdbc.execute("ALTER TABLE IF EXISTS chat_message DROP CONSTRAINT IF EXISTS chat_message_sender_check");
+            jdbc.execute("ALTER TABLE IF EXISTS chat_message ADD CONSTRAINT chat_message_sender_check CHECK (sender IN ('USER', 'ASSISTANT'))");
+            jdbc.execute("ALTER TABLE IF EXISTS a2ui_log DROP CONSTRAINT IF EXISTS a2ui_log_operation_check");
+            jdbc.execute("ALTER TABLE IF EXISTS a2ui_log ADD CONSTRAINT a2ui_log_operation_check CHECK (operation IN ('GENERATE_UI', 'SUBMIT_ACTION', 'EDIT_UI', 'UPDATE_STATE'))");
+        };
+    }
+}

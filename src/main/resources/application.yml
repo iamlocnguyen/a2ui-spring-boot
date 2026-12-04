@@ -1,0 +1,54 @@
+spring:
+  application:
+    name: a2ui-spring-boot
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 3000
+      validation-timeout: 2000
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+    show-sql: false
+  data:
+    web:
+      pageable:
+        default-page-size: 20
+        max-page-size: 50
+
+server:
+  port: ${SERVER_PORT:8080}
+  error:
+    include-message: never
+    include-binding-errors: never
+    include-stacktrace: never
+    include-exception: false
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+    operationsSorter: method
+
+a2ui:
+  llm:
+    base-url: ${A2UI_LLM_BASE_URL:}
+    api-key: ${A2UI_LLM_API_KEY:}
+    model: ${A2UI_LLM_MODEL:}
+    timeout-seconds: ${A2UI_LLM_TIMEOUT_SECONDS:45}
+    max-tokens: ${A2UI_LLM_MAX_TOKENS:1500}
+    prompt-mode: ${A2UI_LLM_PROMPT_MODE:COMPACT}
+    tuned-model-ack: ${A2UI_LLM_TUNED_MODEL_ACK:false}
