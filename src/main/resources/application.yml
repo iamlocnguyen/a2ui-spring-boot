@@ -52,3 +52,4 @@ a2ui:
     max-tokens: ${A2UI_LLM_MAX_TOKENS:1500}
     prompt-mode: ${A2UI_LLM_PROMPT_MODE:COMPACT}
     tuned-model-ack: ${A2UI_LLM_TUNED_MODEL_ACK:false}
+    fallback-enabled: ${A2UI_LLM_FALLBACK_ENABLED:true}

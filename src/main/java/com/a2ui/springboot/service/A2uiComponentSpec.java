@@ -18,6 +18,7 @@ public record A2uiComponentSpec(
         int maxChildren,
         InputKind inputKind,
         boolean isActionTrigger,
+        boolean serverOnly,
         Map<String, A2uiPropSpec> props,
         PropsValidator propsValidator
 ) {
@@ -41,6 +42,7 @@ public record A2uiComponentSpec(
 
     public A2uiComponentSpec(
             String name,
+            String alias,
             String description,
             boolean requiresId,
             ChildPolicy childPolicy,
@@ -50,7 +52,27 @@ public record A2uiComponentSpec(
             Map<String, A2uiPropSpec> props,
             PropsValidator propsValidator
     ) {
-        this(name, null, description, requiresId, childPolicy, maxChildren, inputKind, isActionTrigger, props, propsValidator);
+        this(
+                name, alias, description, requiresId, childPolicy, maxChildren,
+                inputKind, isActionTrigger, false, props, propsValidator
+        );
+    }
+
+    public A2uiComponentSpec(
+            String name,
+            String description,
+            boolean requiresId,
+            ChildPolicy childPolicy,
+            int maxChildren,
+            InputKind inputKind,
+            boolean isActionTrigger,
+            Map<String, A2uiPropSpec> props,
+            PropsValidator propsValidator
+    ) {
+        this(
+                name, null, description, requiresId, childPolicy, maxChildren,
+                inputKind, isActionTrigger, false, props, propsValidator
+        );
     }
 
     public A2uiComponentSpec {
@@ -80,7 +102,14 @@ public record A2uiComponentSpec(
     public A2uiComponentSpec withAlias(String alias) {
         return new A2uiComponentSpec(
                 name, alias, description, requiresId, childPolicy, maxChildren,
-                inputKind, isActionTrigger, props, propsValidator
+                inputKind, isActionTrigger, serverOnly, props, propsValidator
+        );
+    }
+
+    public A2uiComponentSpec withServerOnly(boolean serverOnly) {
+        return new A2uiComponentSpec(
+                name, alias, description, requiresId, childPolicy, maxChildren,
+                inputKind, isActionTrigger, serverOnly, props, propsValidator
         );
     }
 

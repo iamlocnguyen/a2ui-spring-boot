@@ -56,6 +56,37 @@ public class A2uiPatchEngine {
             JsonNode rawPatchEnvelope,
             Set<String> lockedOnceButtonIds
     ) {
+        return applyInternal(
+                currentCanonicalDocJson,
+                currentStateJson,
+                rawPatchEnvelope,
+                lockedOnceButtonIds,
+                ChatConstraints.MAX_PATCH_BYTES
+        );
+    }
+
+    AppliedPatchResult applyServerPatch(
+            String currentCanonicalDocJson,
+            String currentStateJson,
+            JsonNode rawPatchEnvelope,
+            Set<String> lockedOnceButtonIds
+    ) {
+        return applyInternal(
+                currentCanonicalDocJson,
+                currentStateJson,
+                rawPatchEnvelope,
+                lockedOnceButtonIds,
+                ChatConstraints.MAX_A2UI_PAYLOAD_BYTES
+        );
+    }
+
+    private AppliedPatchResult applyInternal(
+            String currentCanonicalDocJson,
+            String currentStateJson,
+            JsonNode rawPatchEnvelope,
+            Set<String> lockedOnceButtonIds,
+            int maxPatchBytes
+    ) {
         if (rawPatchEnvelope == null || !rawPatchEnvelope.isObject()) {
             throw new InvalidUiPatchException("Patch payload must be a JSON object");
         }
@@ -66,8 +97,8 @@ public class A2uiPatchEngine {
         }
 
         String rawPatchBytes = objectMapper.writeValueAsString(rawPatchEnvelope);
-        if (rawPatchBytes.getBytes(StandardCharsets.UTF_8).length > ChatConstraints.MAX_PATCH_BYTES) {
-            throw new InvalidUiPatchException("Patch payload exceeds 4KB limit");
+        if (rawPatchBytes.getBytes(StandardCharsets.UTF_8).length > maxPatchBytes) {
+            throw new InvalidUiPatchException("Patch payload exceeds " + (maxPatchBytes / 1024) + "KB limit");
         }
 
         JsonNode statePatchNode = rawPatchEnvelope.get("statePatch");

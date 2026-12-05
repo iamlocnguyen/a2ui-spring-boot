@@ -1,19 +1,28 @@
 package com.a2ui.springboot.service;
 
 import com.a2ui.springboot.dto.GenerateUiResponse;
+import com.a2ui.springboot.dto.QuerySpec;
+import com.a2ui.springboot.dto.SchemaSnapshot;
 import com.a2ui.springboot.entity.ChatConstraints;
 import com.a2ui.springboot.entity.ChatMessage;
 import com.a2ui.springboot.entity.ChatMessageSender;
 import com.a2ui.springboot.entity.ChatSession;
+import com.a2ui.springboot.entity.SqlQueryRecord;
 import com.a2ui.springboot.entity.UiSurface;
 import com.a2ui.springboot.repository.ChatMessageRepository;
 import com.a2ui.springboot.repository.ChatSessionRepository;
+import com.a2ui.springboot.repository.SqlQueryRecordRepository;
 import com.a2ui.springboot.repository.UiSurfaceRepository;
+import com.a2ui.springboot.service.A2uiResponseClassifier.Classification;
+import com.a2ui.springboot.service.A2uiResponseClassifier.Kind;
 import com.a2ui.springboot.service.LlmException.ErrorCode;
+import com.a2ui.springboot.service.SqlExecutionService.SqlResultSet;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -28,13 +37,15 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * Orchestrates 3-phase UI generation: commit USER prompt, call LLM outside DB TX, commit ASSISTANT UI.
+ * Orchestrates 3-phase UI generation with live DB schema grounding and 2-step LLM composition.
  */
 @Service
 public class UiGenerationService {
 
     private static final Pattern IDEMPOTENCY_KEY_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final int MAX_CONCURRENT_GENERATIONS = 4;
+    private static final Duration TOTAL_GENERATION_BUDGET = Duration.ofSeconds(45);
+    private static final Duration PER_LLM_CALL_CAP = Duration.ofSeconds(25);
 
     private final ChatSessionRepository sessionRepository;
     private final ChatMessageRepository messageRepository;
@@ -44,6 +55,12 @@ public class UiGenerationService {
     private final A2uiValidator validator;
     private final ObjectMapper objectMapper;
     private final Clock clock;
+    private final SqlExecutionService sqlExecutionService;
+    private final SqlViewAssembler sqlViewAssembler;
+    private final SqlQueryRecordRepository sqlQueryRecordRepository;
+    private final SchemaIntrospectionService schemaIntrospectionService;
+    private final A2uiPromptBuilder promptBuilder;
+    private final A2uiResponseClassifier classifier = new A2uiResponseClassifier();
 
     private final ConcurrentHashMap<UUID, Boolean> inFlightBySession = new ConcurrentHashMap<>();
     private final Semaphore globalPermits = new Semaphore(MAX_CONCURRENT_GENERATIONS);
@@ -57,7 +74,46 @@ public class UiGenerationService {
             ObjectMapper objectMapper,
             Clock clock
     ) {
-        this(sessionRepository, messageRepository, null, transactionTemplate, llmClient, validator, objectMapper, clock);
+        this(
+                sessionRepository, messageRepository, null, transactionTemplate,
+                llmClient, validator, objectMapper, clock, null, null, null, null, null
+        );
+    }
+
+    public UiGenerationService(
+            ChatSessionRepository sessionRepository,
+            ChatMessageRepository messageRepository,
+            UiSurfaceRepository surfaceRepository,
+            TransactionTemplate transactionTemplate,
+            LlmClient llmClient,
+            A2uiValidator validator,
+            ObjectMapper objectMapper,
+            Clock clock
+    ) {
+        this(
+                sessionRepository, messageRepository, surfaceRepository, transactionTemplate,
+                llmClient, validator, objectMapper, clock, null, null, null, null, null
+        );
+    }
+
+    public UiGenerationService(
+            ChatSessionRepository sessionRepository,
+            ChatMessageRepository messageRepository,
+            UiSurfaceRepository surfaceRepository,
+            TransactionTemplate transactionTemplate,
+            LlmClient llmClient,
+            A2uiValidator validator,
+            ObjectMapper objectMapper,
+            Clock clock,
+            SqlExecutionService sqlExecutionService,
+            SqlViewAssembler sqlViewAssembler,
+            SqlQueryRecordRepository sqlQueryRecordRepository
+    ) {
+        this(
+                sessionRepository, messageRepository, surfaceRepository, transactionTemplate,
+                llmClient, validator, objectMapper, clock,
+                sqlExecutionService, sqlViewAssembler, sqlQueryRecordRepository, null, null
+        );
     }
 
     @Autowired
@@ -69,7 +125,12 @@ public class UiGenerationService {
             LlmClient llmClient,
             A2uiValidator validator,
             ObjectMapper objectMapper,
-            Clock clock
+            Clock clock,
+            SqlExecutionService sqlExecutionService,
+            SqlViewAssembler sqlViewAssembler,
+            SqlQueryRecordRepository sqlQueryRecordRepository,
+            SchemaIntrospectionService schemaIntrospectionService,
+            A2uiPromptBuilder promptBuilder
     ) {
         this.sessionRepository = sessionRepository;
         this.messageRepository = messageRepository;
@@ -79,16 +140,31 @@ public class UiGenerationService {
         this.validator = validator;
         this.objectMapper = objectMapper;
         this.clock = clock;
+        this.sqlExecutionService = sqlExecutionService;
+        this.sqlViewAssembler = sqlViewAssembler;
+        this.sqlQueryRecordRepository = sqlQueryRecordRepository;
+        this.schemaIntrospectionService = schemaIntrospectionService;
+        this.promptBuilder = promptBuilder != null ? promptBuilder : new A2uiPromptBuilder(validator.catalog());
     }
 
     public GenerateUiResponse generate(UUID sessionId, String rawPrompt, String rawIdempotencyKey) {
-        return generate(sessionId, rawPrompt, rawIdempotencyKey, new A2uiLogScope());
+        return generate(sessionId, rawPrompt, rawIdempotencyKey, null, new A2uiLogScope());
     }
 
     public GenerateUiResponse generate(
             UUID sessionId,
             String rawPrompt,
             String rawIdempotencyKey,
+            A2uiLogScope scope
+    ) {
+        return generate(sessionId, rawPrompt, rawIdempotencyKey, null, scope);
+    }
+
+    public GenerateUiResponse generate(
+            UUID sessionId,
+            String rawPrompt,
+            String rawIdempotencyKey,
+            String llmId,
             A2uiLogScope scope
     ) {
         scope.phase("VALIDATE");
@@ -121,21 +197,29 @@ public class UiGenerationService {
                 scope.phase("LLM");
                 throw new LlmException(ErrorCode.NOT_CONFIGURED, "LLM service is not configured");
             }
+            String resolvedModel = llmClient.resolveModelName(llmId);
+            if (resolvedModel != null && !resolvedModel.isBlank()) {
+                scope.llmModel(resolvedModel);
+            }
 
             if (!globalPermits.tryAcquire()) {
                 scope.phase("LLM");
                 throw new LocalRateLimitException("Too many concurrent UI generations", 5);
             }
 
-            String compactPayload;
+            GeneratedSurfaceResult generated;
             long llmStart = System.nanoTime();
             try {
                 scope.phase("LLM");
-                compactPayload = callLlmWithSingleRepair(phase1.recentContext(), prompt, scope);
+                generated = schemaIntrospectionService == null
+                        ? callLegacySingleStep(phase1.recentContext(), prompt, scope)
+                        : callGroundedPipeline(phase1.recentContext(), prompt, llmId, scope);
             } finally {
                 scope.llmLatencyMs(Math.max(0L, (System.nanoTime() - llmStart) / 1_000_000L));
                 globalPermits.release();
             }
+
+            String compactPayload = generated.compactPayload();
             scope.responseChars(compactPayload.length());
 
             JsonNode compactNode = objectMapper.readTree(compactPayload);
@@ -174,6 +258,20 @@ public class UiGenerationService {
                             )
                     );
                 }
+                if (sqlQueryRecordRepository != null && !generated.queries().isEmpty()) {
+                    for (QuerySpec spec : generated.queries()) {
+                        sqlQueryRecordRepository.saveAndFlush(
+                                SqlQueryRecord.create(
+                                        assistantMsg.getId(),
+                                        spec.id(),
+                                        sessionId,
+                                        spec.sql(),
+                                        fallbackText,
+                                        now
+                                )
+                        );
+                    }
+                }
                 scope.resultMessageId(assistantMsg.getId());
                 return new GenerateUiResponse(
                         ChatDtoMapper.toResponse(phase1.userMessage()),
@@ -183,6 +281,198 @@ public class UiGenerationService {
         } finally {
             inFlightBySession.remove(sessionId);
         }
+    }
+
+    private GeneratedSurfaceResult callLegacySingleStep(
+            List<String> context,
+            String prompt,
+            A2uiLogScope scope
+    ) {
+        try {
+            JsonNode first = llmClient.generateA2ui(context, prompt, null);
+            return new GeneratedSurfaceResult(validator.validateAndCompact(first), List.of());
+        } catch (LlmException firstEx) {
+            if (firstEx.getErrorCode() != ErrorCode.INVALID_OUTPUT) {
+                throw firstEx;
+            }
+            scope.retryCount(1);
+            JsonNode repaired = llmClient.generateA2ui(context, prompt, firstEx.getMessage());
+            return new GeneratedSurfaceResult(validator.validateAndCompact(repaired), List.of());
+        }
+    }
+
+    private GeneratedSurfaceResult callGroundedPipeline(
+            List<String> context,
+            String prompt,
+            String llmId,
+            A2uiLogScope scope
+    ) {
+        PromptMode mode = llmClient.promptModeFor(llmId);
+        if (mode == PromptMode.MINIMAL) {
+            return callMinimalSingleStep(context, prompt, llmId, scope);
+        }
+
+        GenerationBudget budget = new GenerationBudget(clock, TOTAL_GENERATION_BUDGET);
+        SchemaSnapshot schema = schemaIntrospectionService.getSnapshot();
+        String schemaSummary = schemaIntrospectionService.formatForPrompt(schema, prompt);
+
+        String step1Repair = null;
+        Map<String, SqlResultSet> executedResults = null;
+        List<QuerySpec> normalizedQueries = List.of();
+
+        // Step 1: Plan / direct UI (at most 1 initial + 1 shared repair)
+        for (int attempt = 0; attempt < 2; attempt++) {
+            budget.beforeLlmCall();
+            Duration callTimeout = budget.nextCallTimeout(PER_LLM_CALL_CAP);
+            String sysPrompt = promptBuilder.buildCompactPrompt(schema, schemaSummary, step1Repair);
+            String usrPrompt = promptBuilder.buildUserPrompt(context, prompt, PromptMode.COMPACT, step1Repair);
+            JsonNode raw = llmClient.generateWithPrompts(sysPrompt, usrPrompt, callTimeout, llmId);
+
+            Classification cls = classifier.classify(raw);
+            if (cls.kind() == Kind.UI) {
+                try {
+                    String compact = SlotHydrator.validateSkeletonAndHydrate(
+                            raw, Map.of(), objectMapper, sqlViewAssembler, validator
+                    );
+                    return new GeneratedSurfaceResult(compact, List.of());
+                } catch (LlmException ex) {
+                    if (ex.getErrorCode() == ErrorCode.INVALID_OUTPUT && budget.tryConsumeRepair()) {
+                        scope.retryCount(budget.repairsUsed());
+                        step1Repair = ex.getMessage();
+                        continue;
+                    }
+                    throw ex;
+                }
+            }
+
+            if (cls.kind() == Kind.INVALID) {
+                if (budget.tryConsumeRepair()) {
+                    scope.retryCount(budget.repairsUsed());
+                    step1Repair = cls.errorHint();
+                    continue;
+                }
+                throw new LlmException(ErrorCode.INVALID_OUTPUT, cls.errorHint());
+            }
+
+            // DATA_REQUEST
+            if (schema.isEmpty()) {
+                String msg = "FIX: [NO_SCHEMA_AVAILABLE -> generate UI primitives directly without queries]";
+                if (budget.tryConsumeRepair()) {
+                    scope.retryCount(budget.repairsUsed());
+                    step1Repair = msg;
+                    continue;
+                }
+                throw new LlmException(ErrorCode.INVALID_OUTPUT, msg);
+            }
+            if (sqlExecutionService == null || sqlViewAssembler == null) {
+                throw new LlmException(ErrorCode.INVALID_OUTPUT, "SQL execution is not enabled");
+            }
+
+            try {
+                List<QuerySpec> validated = validateAllQueriesAtomically(cls.queries());
+                budget.beforeFetch();
+                Map<String, SqlResultSet> results = executeAllQueries(validated);
+                normalizedQueries = validated;
+                executedResults = results;
+                break;
+            } catch (InvalidSqlQueryException | SqlTimeoutException ex) {
+                if (budget.tryConsumeRepair()) {
+                    scope.retryCount(budget.repairsUsed());
+                    step1Repair = "FIX: [SQL_ERROR -> " + ex.getMessage() + "]";
+                    continue;
+                }
+                throw new LlmException(ErrorCode.INVALID_OUTPUT, ex.getMessage(), null, ex);
+            }
+        }
+
+        if (executedResults == null) {
+            throw new LlmException(ErrorCode.INVALID_OUTPUT, "LLM failed to produce valid UI or SQL request");
+        }
+
+        // Step 2: Compose UI around grounded SQL results (no DATA_REQUEST allowed)
+        String nonce = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        String composeSystem = promptBuilder.buildComposeSystemPrompt();
+        String step2Repair = null;
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            budget.beforeLlmCall();
+            Duration callTimeout = budget.nextCallTimeout(PER_LLM_CALL_CAP);
+            String composeUser = promptBuilder.buildComposeUserPrompt(
+                    prompt, executedResults, nonce, objectMapper, step2Repair
+            );
+            JsonNode raw = llmClient.generateWithPrompts(composeSystem, composeUser, callTimeout, llmId);
+            Classification cls = classifier.classify(raw);
+            if (cls.kind() != Kind.UI) {
+                String hint = cls.kind() == Kind.DATA_REQUEST
+                        ? "FIX: [STEP2_MUST_RETURN_UI -> return {\"v\":1,\"r\":...} only, never queries]"
+                        : cls.errorHint();
+                if (budget.tryConsumeRepair()) {
+                    scope.retryCount(budget.repairsUsed());
+                    step2Repair = hint;
+                    continue;
+                }
+                throw new LlmException(ErrorCode.INVALID_OUTPUT, hint);
+            }
+
+            try {
+                String compact = SlotHydrator.validateSkeletonAndHydrate(
+                        raw, executedResults, objectMapper, sqlViewAssembler, validator
+                );
+                return new GeneratedSurfaceResult(compact, normalizedQueries);
+            } catch (LlmException ex) {
+                if (ex.getErrorCode() == ErrorCode.INVALID_OUTPUT && budget.tryConsumeRepair()) {
+                    scope.retryCount(budget.repairsUsed());
+                    step2Repair = ex.getMessage();
+                    continue;
+                }
+                throw ex;
+            }
+        }
+
+        throw new LlmException(ErrorCode.INVALID_OUTPUT, "LLM failed to compose valid grounded UI");
+    }
+
+    private GeneratedSurfaceResult callMinimalSingleStep(
+            List<String> context,
+            String prompt,
+            String llmId,
+            A2uiLogScope scope
+    ) {
+        String sys = promptBuilder.buildSystemPrompt(PromptMode.MINIMAL);
+        Duration timeout = Duration.ofSeconds(45);
+        try {
+            JsonNode first = llmClient.generateWithPrompts(
+                    sys, promptBuilder.buildUserPrompt(context, prompt, PromptMode.MINIMAL, null), timeout, llmId
+            );
+            return new GeneratedSurfaceResult(validator.validateAndCompact(first), List.of());
+        } catch (LlmException firstEx) {
+            if (firstEx.getErrorCode() != ErrorCode.INVALID_OUTPUT) {
+                throw firstEx;
+            }
+            scope.retryCount(1);
+            JsonNode repaired = llmClient.generateWithPrompts(
+                    sys, promptBuilder.buildUserPrompt(context, prompt, PromptMode.MINIMAL, firstEx.getMessage()),
+                    timeout, llmId
+            );
+            return new GeneratedSurfaceResult(validator.validateAndCompact(repaired), List.of());
+        }
+    }
+
+    private static List<QuerySpec> validateAllQueriesAtomically(List<QuerySpec> rawSpecs) {
+        List<QuerySpec> out = new ArrayList<>(rawSpecs.size());
+        for (QuerySpec spec : rawSpecs) {
+            String normalized = SqlReadOnlyGuard.validateReadOnlySelect(spec.sql());
+            out.add(new QuerySpec(spec.id(), normalized));
+        }
+        return List.copyOf(out);
+    }
+
+    private Map<String, SqlResultSet> executeAllQueries(List<QuerySpec> specs) {
+        Map<String, SqlResultSet> out = new LinkedHashMap<>();
+        for (QuerySpec spec : specs) {
+            out.put(spec.id(), sqlExecutionService.executeReadOnly(spec.sql()));
+        }
+        return out;
     }
 
     private Phase1Result executePhase1(UUID sessionId, String prompt, String idempotencyKey) {
@@ -239,25 +529,17 @@ public class UiGenerationService {
         return lines;
     }
 
-    private String callLlmWithSingleRepair(List<String> context, String prompt, A2uiLogScope scope) {
-        try {
-            JsonNode first = llmClient.generateA2ui(context, prompt, null);
-            return validator.validateAndCompact(first);
-        } catch (LlmException firstEx) {
-            if (firstEx.getErrorCode() != ErrorCode.INVALID_OUTPUT) {
-                throw firstEx;
-            }
-            scope.retryCount(1);
-            JsonNode repaired = llmClient.generateA2ui(context, prompt, firstEx.getMessage());
-            return validator.validateAndCompact(repaired);
-        }
-    }
-
     static String validateIdempotencyKey(String rawKey) {
         if (rawKey == null || !IDEMPOTENCY_KEY_PATTERN.matcher(rawKey.trim()).matches()) {
             throw new InvalidUiActionException("Missing or invalid Idempotency-Key header");
         }
         return rawKey.trim();
+    }
+
+    private record GeneratedSurfaceResult(
+            String compactPayload,
+            List<QuerySpec> queries
+    ) {
     }
 
     private record Phase1Result(

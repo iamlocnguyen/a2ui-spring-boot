@@ -81,13 +81,16 @@ public class UiGenerationController extends ChatApiController {
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             @Valid @RequestBody GenerateUiRequest body
     ) {
+        String requestedLlmId = body.llmId() != null && !body.llmId().isBlank() ? body.llmId().strip() : null;
         GenerateUiResponse response = logService.run(
                 A2uiLogOperation.GENERATE_UI,
                 sessionId,
                 null,
                 idempotencyKey,
                 body.prompt().length(),
-                scope -> generationService.generate(sessionId, body.prompt(), idempotencyKey, scope)
+                scope -> requestedLlmId == null
+                        ? generationService.generate(sessionId, body.prompt(), idempotencyKey, scope)
+                        : generationService.generate(sessionId, body.prompt(), idempotencyKey, requestedLlmId, scope)
         );
         URI location = URI.create(
                 "/api/chat-sessions/" + sessionId + "/messages/" + response.assistantMessage().id()

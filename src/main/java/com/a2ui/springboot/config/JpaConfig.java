@@ -34,7 +34,22 @@ public class JpaConfig {
             jdbc.execute("ALTER TABLE IF EXISTS chat_message DROP CONSTRAINT IF EXISTS chat_message_sender_check");
             jdbc.execute("ALTER TABLE IF EXISTS chat_message ADD CONSTRAINT chat_message_sender_check CHECK (sender IN ('USER', 'ASSISTANT'))");
             jdbc.execute("ALTER TABLE IF EXISTS a2ui_log DROP CONSTRAINT IF EXISTS a2ui_log_operation_check");
-            jdbc.execute("ALTER TABLE IF EXISTS a2ui_log ADD CONSTRAINT a2ui_log_operation_check CHECK (operation IN ('GENERATE_UI', 'SUBMIT_ACTION', 'EDIT_UI', 'UPDATE_STATE'))");
+            jdbc.execute("ALTER TABLE IF EXISTS a2ui_log ADD CONSTRAINT a2ui_log_operation_check CHECK (operation IN ('GENERATE_UI', 'SUBMIT_ACTION', 'EDIT_UI', 'UPDATE_STATE', 'SQL_QUERY'))");
+            jdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS sql_query (
+                        surface_message_id UUID NOT NULL,
+                        query_key VARCHAR(16) NOT NULL DEFAULT 'q1',
+                        session_id UUID NOT NULL,
+                        sql_text TEXT NOT NULL,
+                        title VARCHAR(120) NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL,
+                        PRIMARY KEY (surface_message_id, query_key)
+                    )
+                    """);
+            jdbc.execute("ALTER TABLE IF EXISTS sql_query ADD COLUMN IF NOT EXISTS query_key VARCHAR(16) NOT NULL DEFAULT 'q1'");
+            jdbc.execute("ALTER TABLE IF EXISTS sql_query DROP CONSTRAINT IF EXISTS sql_query_pkey");
+            jdbc.execute("ALTER TABLE IF EXISTS sql_query ADD CONSTRAINT sql_query_pkey PRIMARY KEY (surface_message_id, query_key)");
+            jdbc.execute("CREATE INDEX IF NOT EXISTS ix_sql_query_session_id ON sql_query (session_id, surface_message_id)");
         };
     }
 }

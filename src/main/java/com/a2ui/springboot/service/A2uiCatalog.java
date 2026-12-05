@@ -124,7 +124,7 @@ public class A2uiCatalog {
 
     public List<A2uiComponentSpec> customComponents() {
         return components.values().stream()
-                .filter(spec -> !CORE_COMPONENT_NAMES.contains(spec.name()))
+                .filter(spec -> !CORE_COMPONENT_NAMES.contains(spec.name()) && !spec.serverOnly())
                 .sorted(Comparator.comparing(A2uiComponentSpec::name))
                 .toList();
     }

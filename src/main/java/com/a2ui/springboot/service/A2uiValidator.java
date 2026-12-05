@@ -424,7 +424,71 @@ public class A2uiValidator {
                 }
                 yield mapNode;
             }
+            case TABLE_COLUMNS -> canonicalizeTableColumns(rawVal, prop);
+            case TABLE_ROWS -> canonicalizeTableRows(rawVal, prop);
         };
+    }
+
+    private ArrayNode canonicalizeTableColumns(JsonNode rawVal, A2uiPropSpec prop) {
+        int maxCols = prop.maxItems() != null ? prop.maxItems() : 12;
+        int maxNameLen = prop.maxLength() != null ? prop.maxLength() : 40;
+        if (!rawVal.isArray() || rawVal.isEmpty() || rawVal.size() > maxCols) {
+            throw invalid("Field '" + prop.name() + "' must contain 1.." + maxCols + " columns");
+        }
+        ArrayNode outCols = objectMapper.createArrayNode();
+        for (JsonNode colNode : rawVal) {
+            if (!colNode.isArray() || colNode.size() != 2 || !colNode.get(0).isString() || !colNode.get(1).isString()) {
+                throw invalid("Each column in '" + prop.name() + "' must be [name, typeHint]");
+            }
+            String colName = validateString(colNode.get(0).asString(), prop.name() + ".name", maxNameLen, false);
+            if (colName.isBlank()) {
+                throw invalid("Column name must not be blank");
+            }
+            String hint = colNode.get(1).asString();
+            if (!Set.of("s", "n", "o", "j", "d", "b", "u").contains(hint)) {
+                throw invalid("Unsupported column typeHint: " + hint);
+            }
+            ArrayNode pair = objectMapper.createArrayNode();
+            pair.add(colName);
+            pair.add(hint);
+            outCols.add(pair);
+        }
+        return outCols;
+    }
+
+    private ArrayNode canonicalizeTableRows(JsonNode rawVal, A2uiPropSpec prop) {
+        int maxRows = prop.maxItems() != null ? prop.maxItems() : 50;
+        int maxCellLen = prop.maxLength() != null ? prop.maxLength() : 120;
+        if (!rawVal.isArray() || rawVal.size() > maxRows) {
+            throw invalid("Field '" + prop.name() + "' must contain 0.." + maxRows + " rows");
+        }
+        ArrayNode outRows = objectMapper.createArrayNode();
+        for (JsonNode rowNode : rawVal) {
+            if (!rowNode.isArray()) {
+                throw invalid("Each row in '" + prop.name() + "' must be an array");
+            }
+            ArrayNode outRow = objectMapper.createArrayNode();
+            for (JsonNode cell : rowNode) {
+                if (cell == null || cell.isNull()) {
+                    outRow.addNull();
+                } else if (cell.isBoolean()) {
+                    outRow.add(cell.asBoolean());
+                } else if (cell.isNumber()) {
+                    double d = cell.asDouble();
+                    if (!Double.isFinite(d)) {
+                        throw invalid("Table numeric cell must be finite");
+                    }
+                    outRow.add(cell);
+                } else if (cell.isString()) {
+                    String text = validateString(cell.asString(), prop.name() + ".cell", maxCellLen, true);
+                    outRow.add(text);
+                } else {
+                    throw invalid("Table cells must be scalar (string, number, boolean, or null)");
+                }
+            }
+            outRows.add(outRow);
+        }
+        return outRows;
     }
 
     private JsonNode defaultNode(Object defaultVal) {

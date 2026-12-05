@@ -7,23 +7,29 @@ import com.a2ui.springboot.entity.ChatConstraints;
 import com.a2ui.springboot.entity.ChatMessage;
 import com.a2ui.springboot.entity.ChatMessageKind;
 import com.a2ui.springboot.entity.ChatSession;
+import com.a2ui.springboot.entity.SqlQueryRecord;
 import com.a2ui.springboot.entity.UiPatchLog;
 import com.a2ui.springboot.entity.UiPatchOrigin;
 import com.a2ui.springboot.entity.UiSurface;
 import com.a2ui.springboot.repository.ChatMessageRepository;
 import com.a2ui.springboot.repository.ChatSessionRepository;
+import com.a2ui.springboot.repository.SqlQueryRecordRepository;
 import com.a2ui.springboot.repository.UiPatchLogRepository;
 import com.a2ui.springboot.repository.UiSurfaceRepository;
 import com.a2ui.springboot.service.A2uiComponentSpec.InputKind;
 import com.a2ui.springboot.service.A2uiPatchEngine.AppliedPatchResult;
+import com.a2ui.springboot.service.SqlExecutionService.SqlResultSet;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -46,6 +52,9 @@ public class UiActionService {
     private final A2uiPatchEngine patchEngine;
     private final ObjectMapper objectMapper;
     private final Clock clock;
+    private final SqlQueryRecordRepository sqlQueryRecordRepository;
+    private final SqlExecutionService sqlExecutionService;
+    private final SqlViewAssembler sqlViewAssembler;
 
     public UiActionService(
             ChatSessionRepository sessionRepository,
@@ -54,7 +63,32 @@ public class UiActionService {
             ObjectMapper objectMapper,
             Clock clock
     ) {
-        this(sessionRepository, messageRepository, null, null, validator, null, objectMapper, clock);
+        this(sessionRepository, messageRepository, null, null, validator, null, objectMapper, clock, null, null, null);
+    }
+
+    public UiActionService(
+            ChatSessionRepository sessionRepository,
+            ChatMessageRepository messageRepository,
+            UiSurfaceRepository surfaceRepository,
+            UiPatchLogRepository patchLogRepository,
+            A2uiValidator validator,
+            A2uiPatchEngine patchEngine,
+            ObjectMapper objectMapper,
+            Clock clock
+    ) {
+        this(
+                sessionRepository,
+                messageRepository,
+                surfaceRepository,
+                patchLogRepository,
+                validator,
+                patchEngine,
+                objectMapper,
+                clock,
+                null,
+                null,
+                null
+        );
     }
 
     @Autowired
@@ -66,7 +100,10 @@ public class UiActionService {
             A2uiValidator validator,
             A2uiPatchEngine patchEngine,
             ObjectMapper objectMapper,
-            Clock clock
+            Clock clock,
+            SqlQueryRecordRepository sqlQueryRecordRepository,
+            SqlExecutionService sqlExecutionService,
+            SqlViewAssembler sqlViewAssembler
     ) {
         this.sessionRepository = sessionRepository;
         this.messageRepository = messageRepository;
@@ -76,6 +113,9 @@ public class UiActionService {
         this.patchEngine = patchEngine;
         this.objectMapper = objectMapper;
         this.clock = clock;
+        this.sqlQueryRecordRepository = sqlQueryRecordRepository;
+        this.sqlExecutionService = sqlExecutionService;
+        this.sqlViewAssembler = sqlViewAssembler;
     }
 
     @Transactional
@@ -153,6 +193,28 @@ public class UiActionService {
 
         Map<String, Object> sanitizedValues = validateValues(request.values(), metadata.inputFields());
 
+        List<ObjectNode> extraUiPatches = List.of();
+        Matcher refreshMatcher = Pattern.compile("^sql_refresh(?:_(q[1-9]))?$").matcher(buttonSpec.action());
+        if (refreshMatcher.matches()) {
+            if (sqlQueryRecordRepository == null || sqlExecutionService == null || sqlViewAssembler == null) {
+                throw new InvalidUiActionException("SQL refresh is not available");
+            }
+            String queryKey = refreshMatcher.group(1) != null ? refreshMatcher.group(1) : "q1";
+            SqlQueryRecord sqlRecord = sqlQueryRecordRepository
+                    .findBySurfaceMessageIdAndSessionIdAndQueryKey(surfaceMessageId, sessionId, queryKey)
+                    .orElseThrow(() -> new InvalidUiActionException("No SQL query '" + queryKey + "' is bound to this surface"));
+
+            String canonicalDocJson = lockedSurface != null ? lockedSurface.getDocument() : null;
+            List<String> tableIds = findBoundTableIds(canonicalDocJson, queryKey);
+            if (tableIds.isEmpty()) {
+                throw new UiActionTargetGoneException("No Table node bound to '" + queryKey + "' on this surface");
+            }
+            String metaId = findMetaBadgeId(canonicalDocJson, queryKey);
+            String safeSql = SqlReadOnlyGuard.validateReadOnlySelect(sqlRecord.getSqlText());
+            SqlResultSet refreshed = sqlExecutionService.executeReadOnly(safeSql);
+            extraUiPatches = sqlViewAssembler.buildRefreshUiPatch(refreshed, tableIds, metaId);
+        }
+
         Map<String, Object> actionPayload = new LinkedHashMap<>();
         actionPayload.put("sourceMessageId", surfaceMessageId.toString());
         actionPayload.put("buttonId", buttonId);
@@ -185,6 +247,7 @@ public class UiActionService {
                     buttonId,
                     buttonSpec.once(),
                     sanitizedValues,
+                    extraUiPatches,
                     idempotencyKey,
                     saved.getId(),
                     now
@@ -217,11 +280,12 @@ public class UiActionService {
             String buttonId,
             boolean once,
             Map<String, Object> sanitizedValues,
+            List<ObjectNode> extraUiPatches,
             String idempotencyKey,
             UUID actionMessageId,
             Instant now
     ) {
-        if (sanitizedValues.isEmpty() && !once) {
+        if (sanitizedValues.isEmpty() && !once && (extraUiPatches == null || extraUiPatches.isEmpty())) {
             return null;
         }
         ObjectNode patchRoot = objectMapper.createObjectNode();
@@ -234,25 +298,40 @@ public class UiActionService {
             statePatch.set("set", setObj);
             patchRoot.set("statePatch", statePatch);
         }
-        if (once) {
+        if (once || (extraUiPatches != null && !extraUiPatches.isEmpty())) {
             ArrayNode uiPatchArr = objectMapper.createArrayNode();
-            ObjectNode disableOp = objectMapper.createObjectNode();
-            disableOp.put("op", "updateProps");
-            disableOp.put("id", buttonId);
-            ObjectNode props = objectMapper.createObjectNode();
-            props.put("dis", true);
-            disableOp.set("props", props);
-            uiPatchArr.add(disableOp);
+            if (once) {
+                ObjectNode disableOp = objectMapper.createObjectNode();
+                disableOp.put("op", "updateProps");
+                disableOp.put("id", buttonId);
+                ObjectNode props = objectMapper.createObjectNode();
+                props.put("dis", true);
+                disableOp.set("props", props);
+                uiPatchArr.add(disableOp);
+            }
+            if (extraUiPatches != null) {
+                for (ObjectNode extra : extraUiPatches) {
+                    uiPatchArr.add(extra);
+                }
+            }
             patchRoot.set("uiPatch", uiPatchArr);
         }
 
         long fromRev = lockedSurface.getRevision();
-        AppliedPatchResult applied = patchEngine.apply(
-                lockedSurface.getDocument(),
-                lockedSurface.getState(),
-                patchRoot,
-                Set.of()
-        );
+        boolean isServerPatch = extraUiPatches != null && !extraUiPatches.isEmpty();
+        AppliedPatchResult applied = isServerPatch
+                ? patchEngine.applyServerPatch(
+                        lockedSurface.getDocument(),
+                        lockedSurface.getState(),
+                        patchRoot,
+                        Set.of()
+                )
+                : patchEngine.apply(
+                        lockedSurface.getDocument(),
+                        lockedSurface.getState(),
+                        patchRoot,
+                        Set.of()
+                );
         long toRev = fromRev + 1;
         lockedSurface.applyRevision(toRev, applied.nextCanonicalDocJson(), applied.nextStateJson(), now);
         surfaceRepository.saveAndFlush(lockedSurface);
@@ -370,5 +449,76 @@ public class UiActionService {
         return base.length() > ChatConstraints.MAX_CONTENT_LENGTH
                 ? base.substring(0, ChatConstraints.MAX_CONTENT_LENGTH)
                 : base;
+    }
+
+    private List<String> findBoundTableIds(String canonicalDocJson, String queryKey) {
+        if (canonicalDocJson == null || canonicalDocJson.isBlank()) {
+            return "q1".equals(queryKey) ? List.of(SqlViewAssembler.TABLE_NODE_ID) : List.of();
+        }
+        try {
+            JsonNode tree = objectMapper.readTree(canonicalDocJson);
+            List<String> ids = new ArrayList<>();
+            collectMatchingTableIds(tree.get("root"), queryKey, ids);
+            return ids;
+        } catch (Exception ex) {
+            return List.of();
+        }
+    }
+
+    private void collectMatchingTableIds(JsonNode node, String queryKey, List<String> out) {
+        if (node == null || !node.isObject()) {
+            return;
+        }
+        if ("Table".equals(node.path("type").asString(""))) {
+            String id = node.path("id").asString("");
+            String prefix = "sql_tbl_" + queryKey;
+            if (id.equals(prefix) || id.startsWith(prefix + "_")
+                    || ("q1".equals(queryKey) && SqlViewAssembler.TABLE_NODE_ID.equals(id))) {
+                out.add(id);
+            }
+        }
+        JsonNode children = node.get("children");
+        if (children != null && children.isArray()) {
+            for (JsonNode child : children) {
+                collectMatchingTableIds(child, queryKey, out);
+            }
+        }
+    }
+
+    private String findMetaBadgeId(String canonicalDocJson, String queryKey) {
+        if (canonicalDocJson == null || canonicalDocJson.isBlank()) {
+            return "q1".equals(queryKey) ? SqlViewAssembler.META_NODE_ID : null;
+        }
+        try {
+            JsonNode tree = objectMapper.readTree(canonicalDocJson);
+            String candidate = "sql_meta_" + queryKey;
+            if (hasNodeId(tree.get("root"), candidate)) {
+                return candidate;
+            }
+            if ("q1".equals(queryKey) && hasNodeId(tree.get("root"), SqlViewAssembler.META_NODE_ID)) {
+                return SqlViewAssembler.META_NODE_ID;
+            }
+            return null;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private static boolean hasNodeId(JsonNode node, String targetId) {
+        if (node == null || !node.isObject()) {
+            return false;
+        }
+        if (targetId.equals(node.path("id").asString(""))) {
+            return true;
+        }
+        JsonNode children = node.get("children");
+        if (children != null && children.isArray()) {
+            for (JsonNode child : children) {
+                if (hasNodeId(child, targetId)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }
