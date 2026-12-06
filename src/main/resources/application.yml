@@ -53,3 +53,27 @@ a2ui:
     prompt-mode: ${A2UI_LLM_PROMPT_MODE:COMPACT}
     tuned-model-ack: ${A2UI_LLM_TUNED_MODEL_ACK:false}
     fallback-enabled: ${A2UI_LLM_FALLBACK_ENABLED:true}
+  databases:
+    default-key: dev
+    entries:
+      - key: retail
+        label: "User 1 · Retail"
+        description: "retail_orders (orders, customers, products, revenue)"
+        table-name: retail_orders
+        url: jdbc:postgresql://127.0.0.1:54329/a2ui_user_retail
+        username: a2ui_user_retail
+        password: ${A2UI_DB_RETAIL_PASSWORD:}
+      - key: hr
+        label: "User 2 · HR"
+        description: "employee_records (staff, salaries, performance, leave)"
+        table-name: employee_records
+        url: jdbc:postgresql://127.0.0.1:54329/a2ui_user_hr
+        username: a2ui_user_hr
+        password: ${A2UI_DB_HR_PASSWORD:}
+      - key: clinic
+        label: "User 3 · Clinic"
+        description: "clinic_visits (patients, doctors, diagnoses, fees)"
+        table-name: clinic_visits
+        url: jdbc:postgresql://127.0.0.1:54329/a2ui_user_clinic
+        username: a2ui_user_clinic
+        password: ${A2UI_DB_CLINIC_PASSWORD:}

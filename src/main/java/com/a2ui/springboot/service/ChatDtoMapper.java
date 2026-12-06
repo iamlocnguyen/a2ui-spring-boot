@@ -31,7 +31,8 @@ public final class ChatDtoMapper {
                 session.getStatus(),
                 session.getCreatedAt(),
                 session.getUpdatedAt(),
-                session.getClosedAt()
+                session.getClosedAt(),
+                session.getDbKey() != null ? session.getDbKey() : "dev"
         );
     }
 

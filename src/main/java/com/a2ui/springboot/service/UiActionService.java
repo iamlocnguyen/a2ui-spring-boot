@@ -55,6 +55,7 @@ public class UiActionService {
     private final SqlQueryRecordRepository sqlQueryRecordRepository;
     private final SqlExecutionService sqlExecutionService;
     private final SqlViewAssembler sqlViewAssembler;
+    private final UserDatabaseRegistry userDatabaseRegistry;
 
     public UiActionService(
             ChatSessionRepository sessionRepository,
@@ -91,7 +92,6 @@ public class UiActionService {
         );
     }
 
-    @Autowired
     public UiActionService(
             ChatSessionRepository sessionRepository,
             ChatMessageRepository messageRepository,
@@ -105,6 +105,26 @@ public class UiActionService {
             SqlExecutionService sqlExecutionService,
             SqlViewAssembler sqlViewAssembler
     ) {
+        this(sessionRepository, messageRepository, surfaceRepository, patchLogRepository,
+                validator, patchEngine, objectMapper, clock, sqlQueryRecordRepository,
+                sqlExecutionService, sqlViewAssembler, null);
+    }
+
+    @Autowired
+    public UiActionService(
+            ChatSessionRepository sessionRepository,
+            ChatMessageRepository messageRepository,
+            UiSurfaceRepository surfaceRepository,
+            UiPatchLogRepository patchLogRepository,
+            A2uiValidator validator,
+            A2uiPatchEngine patchEngine,
+            ObjectMapper objectMapper,
+            Clock clock,
+            SqlQueryRecordRepository sqlQueryRecordRepository,
+            SqlExecutionService sqlExecutionService,
+            SqlViewAssembler sqlViewAssembler,
+            @Autowired(required = false) UserDatabaseRegistry userDatabaseRegistry
+    ) {
         this.sessionRepository = sessionRepository;
         this.messageRepository = messageRepository;
         this.surfaceRepository = surfaceRepository;
@@ -116,6 +136,7 @@ public class UiActionService {
         this.sqlQueryRecordRepository = sqlQueryRecordRepository;
         this.sqlExecutionService = sqlExecutionService;
         this.sqlViewAssembler = sqlViewAssembler;
+        this.userDatabaseRegistry = userDatabaseRegistry;
     }
 
     @Transactional
@@ -211,7 +232,14 @@ public class UiActionService {
             }
             String metaId = findMetaBadgeId(canonicalDocJson, queryKey);
             String safeSql = SqlReadOnlyGuard.validateReadOnlySelect(sqlRecord.getSqlText());
-            SqlResultSet refreshed = sqlExecutionService.executeReadOnly(safeSql);
+            String sessionDbKey = session.getDbKey() != null ? session.getDbKey() : UserDatabaseRegistry.DEFAULT_KEY;
+            if (!sessionDbKey.equals(sqlRecord.getDbKey())) {
+                throw new DatabaseMismatchException(sqlRecord.getDbKey(), sessionDbKey);
+            }
+            UserDatabaseRegistry.UserDatabase targetDb = userDatabaseRegistry != null
+                    ? userDatabaseRegistry.require(sqlRecord.getDbKey())
+                    : null;
+            SqlResultSet refreshed = sqlExecutionService.executeReadOnly(safeSql, targetDb);
             extraUiPatches = sqlViewAssembler.buildRefreshUiPatch(refreshed, tableIds, metaId);
         }
 

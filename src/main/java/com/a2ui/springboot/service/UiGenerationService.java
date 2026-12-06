@@ -60,6 +60,7 @@ public class UiGenerationService {
     private final SqlQueryRecordRepository sqlQueryRecordRepository;
     private final SchemaIntrospectionService schemaIntrospectionService;
     private final A2uiPromptBuilder promptBuilder;
+    private final UserDatabaseRegistry userDatabaseRegistry;
     private final A2uiResponseClassifier classifier = new A2uiResponseClassifier();
 
     private final ConcurrentHashMap<UUID, Boolean> inFlightBySession = new ConcurrentHashMap<>();
@@ -116,7 +117,6 @@ public class UiGenerationService {
         );
     }
 
-    @Autowired
     public UiGenerationService(
             ChatSessionRepository sessionRepository,
             ChatMessageRepository messageRepository,
@@ -132,6 +132,30 @@ public class UiGenerationService {
             SchemaIntrospectionService schemaIntrospectionService,
             A2uiPromptBuilder promptBuilder
     ) {
+        this(
+                sessionRepository, messageRepository, surfaceRepository, transactionTemplate,
+                llmClient, validator, objectMapper, clock, sqlExecutionService, sqlViewAssembler,
+                sqlQueryRecordRepository, schemaIntrospectionService, promptBuilder, null
+        );
+    }
+
+    @Autowired
+    public UiGenerationService(
+            ChatSessionRepository sessionRepository,
+            ChatMessageRepository messageRepository,
+            UiSurfaceRepository surfaceRepository,
+            TransactionTemplate transactionTemplate,
+            LlmClient llmClient,
+            A2uiValidator validator,
+            ObjectMapper objectMapper,
+            Clock clock,
+            SqlExecutionService sqlExecutionService,
+            SqlViewAssembler sqlViewAssembler,
+            SqlQueryRecordRepository sqlQueryRecordRepository,
+            SchemaIntrospectionService schemaIntrospectionService,
+            A2uiPromptBuilder promptBuilder,
+            @Autowired(required = false) UserDatabaseRegistry userDatabaseRegistry
+    ) {
         this.sessionRepository = sessionRepository;
         this.messageRepository = messageRepository;
         this.surfaceRepository = surfaceRepository;
@@ -145,6 +169,7 @@ public class UiGenerationService {
         this.sqlQueryRecordRepository = sqlQueryRecordRepository;
         this.schemaIntrospectionService = schemaIntrospectionService;
         this.promptBuilder = promptBuilder != null ? promptBuilder : new A2uiPromptBuilder(validator.catalog());
+        this.userDatabaseRegistry = userDatabaseRegistry;
     }
 
     public GenerateUiResponse generate(UUID sessionId, String rawPrompt, String rawIdempotencyKey) {
@@ -213,7 +238,7 @@ public class UiGenerationService {
                 scope.phase("LLM");
                 generated = schemaIntrospectionService == null
                         ? callLegacySingleStep(phase1.recentContext(), prompt, scope)
-                        : callGroundedPipeline(phase1.recentContext(), prompt, llmId, scope);
+                        : callGroundedPipeline(phase1.recentContext(), prompt, llmId, phase1.dbKey(), scope);
             } finally {
                 scope.llmLatencyMs(Math.max(0L, (System.nanoTime() - llmStart) / 1_000_000L));
                 globalPermits.release();
@@ -267,7 +292,8 @@ public class UiGenerationService {
                                         sessionId,
                                         spec.sql(),
                                         fallbackText,
-                                        now
+                                        now,
+                                        phase1.dbKey()
                                 )
                         );
                     }
@@ -305,6 +331,7 @@ public class UiGenerationService {
             List<String> context,
             String prompt,
             String llmId,
+            String dbKey,
             A2uiLogScope scope
     ) {
         PromptMode mode = llmClient.promptModeFor(llmId);
@@ -313,7 +340,9 @@ public class UiGenerationService {
         }
 
         GenerationBudget budget = new GenerationBudget(clock, TOTAL_GENERATION_BUDGET);
-        SchemaSnapshot schema = schemaIntrospectionService.getSnapshot();
+        SchemaSnapshot schema = (dbKey == null || dbKey.isBlank() || UserDatabaseRegistry.DEFAULT_KEY.equals(dbKey))
+                ? schemaIntrospectionService.getSnapshot()
+                : schemaIntrospectionService.getSnapshot(dbKey);
         String schemaSummary = schemaIntrospectionService.formatForPrompt(schema, prompt);
 
         String step1Repair = null;
@@ -371,7 +400,7 @@ public class UiGenerationService {
             try {
                 List<QuerySpec> validated = validateAllQueriesAtomically(cls.queries());
                 budget.beforeFetch();
-                Map<String, SqlResultSet> results = executeAllQueries(validated);
+                Map<String, SqlResultSet> results = executeAllQueries(validated, dbKey);
                 normalizedQueries = validated;
                 executedResults = results;
                 break;
@@ -467,10 +496,17 @@ public class UiGenerationService {
         return List.copyOf(out);
     }
 
-    private Map<String, SqlResultSet> executeAllQueries(List<QuerySpec> specs) {
+    private Map<String, SqlResultSet> executeAllQueries(List<QuerySpec> specs, String dbKey) {
+        UserDatabaseRegistry.UserDatabase targetDb =
+                (userDatabaseRegistry != null && dbKey != null && !UserDatabaseRegistry.DEFAULT_KEY.equals(dbKey))
+                        ? userDatabaseRegistry.require(dbKey)
+                        : null;
         Map<String, SqlResultSet> out = new LinkedHashMap<>();
         for (QuerySpec spec : specs) {
-            out.put(spec.id(), sqlExecutionService.executeReadOnly(spec.sql()));
+            SqlResultSet rs = targetDb == null
+                    ? sqlExecutionService.executeReadOnly(spec.sql())
+                    : sqlExecutionService.executeReadOnly(spec.sql(), targetDb);
+            out.put(spec.id(), rs);
         }
         return out;
     }
@@ -495,6 +531,7 @@ public class UiGenerationService {
             if (existingAssistant.isPresent()) {
                 return new Phase1Result(
                         userMsg,
+                        session.getDbKey(),
                         List.of(),
                         new GenerateUiResponse(
                                 ChatDtoMapper.toResponse(userMsg),
@@ -502,14 +539,14 @@ public class UiGenerationService {
                         )
                 );
             }
-            return new Phase1Result(userMsg, loadRecentContext(sessionId), null);
+            return new Phase1Result(userMsg, session.getDbKey(), loadRecentContext(sessionId), null);
         }
 
         List<String> context = loadRecentContext(sessionId);
         ChatMessage userMsg = messageRepository.saveAndFlush(
                 ChatMessage.createUserMessage(session, prompt, clock.instant(), idempotencyKey)
         );
-        return new Phase1Result(userMsg, context, null);
+        return new Phase1Result(userMsg, session.getDbKey(), context, null);
     }
 
     private List<String> loadRecentContext(UUID sessionId) {
@@ -544,6 +581,7 @@ public class UiGenerationService {
 
     private record Phase1Result(
             ChatMessage userMessage,
+            String dbKey,
             List<String> recentContext,
             GenerateUiResponse replayResponse
     ) {

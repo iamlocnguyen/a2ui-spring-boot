@@ -8,6 +8,7 @@ import com.a2ui.springboot.repository.ChatSessionRepository;
 import java.time.Clock;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -28,19 +29,38 @@ public class ChatSessionService {
     private final ChatSessionRepository repository;
     private final TransactionTemplate tx;
     private final Clock clock;
+    private final UserDatabaseRegistry userDatabaseRegistry;
 
     public ChatSessionService(
             ChatSessionRepository repository,
             PlatformTransactionManager txManager,
             Clock clock
     ) {
+        this(repository, txManager, clock, null);
+    }
+
+    @Autowired
+    public ChatSessionService(
+            ChatSessionRepository repository,
+            PlatformTransactionManager txManager,
+            Clock clock,
+            @Autowired(required = false) UserDatabaseRegistry userDatabaseRegistry
+    ) {
         this.repository = repository;
         this.tx = new TransactionTemplate(txManager);
         this.clock = clock;
+        this.userDatabaseRegistry = userDatabaseRegistry;
     }
 
     public OpenResult open(String rawTitle, UUID idempotencyKey) {
+        return open(rawTitle, idempotencyKey, null);
+    }
+
+    public OpenResult open(String rawTitle, UUID idempotencyKey, String rawDbKey) {
         String title = (rawTitle == null) ? DEFAULT_TITLE : rawTitle.strip();
+        String dbKey = (userDatabaseRegistry != null)
+                ? userDatabaseRegistry.validateKeyOrDefault(rawDbKey)
+                : ((rawDbKey == null || rawDbKey.isBlank()) ? UserDatabaseRegistry.DEFAULT_KEY : rawDbKey.strip());
 
         if (idempotencyKey != null) {
             Optional<ChatSession> existing = repository.findByClientRequestId(idempotencyKey);
@@ -51,7 +71,7 @@ public class ChatSessionService {
 
         try {
             ChatSession saved = tx.execute(status ->
-                    repository.saveAndFlush(ChatSession.open(title, idempotencyKey)));
+                    repository.saveAndFlush(ChatSession.open(title, idempotencyKey, dbKey)));
             return new OpenResult(ChatDtoMapper.toResponse(saved), true);
         } catch (DataIntegrityViolationException ex) {
             // Concurrent duplicate Idempotency-Key: previous transaction rolled back cleanly;

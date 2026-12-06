@@ -52,7 +52,10 @@ public class ChatSessionController extends ChatApiController {
             @Valid @RequestBody(required = false) CreateChatSessionRequest body
     ) {
         String rawTitle = (body == null) ? null : body.title();
-        ChatSessionService.OpenResult result = service.open(rawTitle, idempotencyKey);
+        String rawDbKey = (body == null) ? null : body.dbKey();
+        ChatSessionService.OpenResult result = (rawDbKey == null || rawDbKey.isBlank())
+                ? service.open(rawTitle, idempotencyKey)
+                : service.open(rawTitle, idempotencyKey, rawDbKey);
         if (!result.created()) {
             return ResponseEntity.ok(result.session());
         }

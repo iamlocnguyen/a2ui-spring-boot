@@ -23,12 +23,13 @@ public class SqlQueryRecordRepository {
     public SqlQueryRecord saveAndFlush(SqlQueryRecord record) {
         jdbcTemplate.update(
                 """
-                INSERT INTO sql_query (surface_message_id, query_key, session_id, sql_text, title, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO sql_query (surface_message_id, query_key, db_key, session_id, sql_text, title, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (surface_message_id, query_key) DO NOTHING
                 """,
                 record.surfaceMessageId(),
                 record.queryKey(),
+                record.dbKey(),
                 record.sessionId(),
                 record.sqlText(),
                 record.title(),
@@ -48,7 +49,7 @@ public class SqlQueryRecordRepository {
     ) {
         List<SqlQueryRecord> rows = jdbcTemplate.query(
                 """
-                SELECT surface_message_id, query_key, session_id, sql_text, title, created_at
+                SELECT surface_message_id, query_key, db_key, session_id, sql_text, title, created_at
                 FROM sql_query
                 WHERE surface_message_id = ? AND session_id = ? AND query_key = ?
                 """,
@@ -58,7 +59,8 @@ public class SqlQueryRecordRepository {
                         rs.getObject("session_id", UUID.class),
                         rs.getString("sql_text"),
                         rs.getString("title"),
-                        rs.getTimestamp("created_at").toInstant()
+                        rs.getTimestamp("created_at").toInstant(),
+                        rs.getString("db_key")
                 ),
                 surfaceMessageId,
                 sessionId,

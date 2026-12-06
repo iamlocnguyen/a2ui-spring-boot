@@ -12,6 +12,17 @@ public record ChatSessionResponse(
         ChatSessionStatus status,
         Instant createdAt,
         Instant updatedAt,
-        Instant closedAt
+        Instant closedAt,
+        String dbKey
 ) {
+    public ChatSessionResponse(
+            UUID id,
+            String title,
+            ChatSessionStatus status,
+            Instant createdAt,
+            Instant updatedAt,
+            Instant closedAt
+    ) {
+        this(id, title, status, createdAt, updatedAt, closedAt, "dev");
+    }
 }

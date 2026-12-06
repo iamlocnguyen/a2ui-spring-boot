@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
@@ -37,6 +38,7 @@ public class SqlQueryService {
     private final SqlViewAssembler sqlViewAssembler;
     private final ObjectMapper objectMapper;
     private final Clock clock;
+    private final UserDatabaseRegistry userDatabaseRegistry;
 
     private final ConcurrentHashMap<UUID, Boolean> inFlightBySession = new ConcurrentHashMap<>();
 
@@ -51,6 +53,23 @@ public class SqlQueryService {
             ObjectMapper objectMapper,
             Clock clock
     ) {
+        this(sessionRepository, messageRepository, surfaceRepository, sqlQueryRecordRepository,
+                transactionTemplate, sqlExecutionService, sqlViewAssembler, objectMapper, clock, null);
+    }
+
+    @Autowired
+    public SqlQueryService(
+            ChatSessionRepository sessionRepository,
+            ChatMessageRepository messageRepository,
+            UiSurfaceRepository surfaceRepository,
+            SqlQueryRecordRepository sqlQueryRecordRepository,
+            TransactionTemplate transactionTemplate,
+            SqlExecutionService sqlExecutionService,
+            SqlViewAssembler sqlViewAssembler,
+            ObjectMapper objectMapper,
+            Clock clock,
+            @Autowired(required = false) UserDatabaseRegistry userDatabaseRegistry
+    ) {
         this.sessionRepository = sessionRepository;
         this.messageRepository = messageRepository;
         this.surfaceRepository = surfaceRepository;
@@ -60,6 +79,7 @@ public class SqlQueryService {
         this.sqlViewAssembler = sqlViewAssembler;
         this.objectMapper = objectMapper;
         this.clock = clock;
+        this.userDatabaseRegistry = userDatabaseRegistry;
     }
 
     public GenerateUiResponse executeSql(
@@ -92,7 +112,10 @@ public class SqlQueryService {
             }
 
             scope.phase("SQL");
-            SqlResultSet rs = sqlExecutionService.executeReadOnly(normalizedSql);
+            UserDatabaseRegistry.UserDatabase targetDb = userDatabaseRegistry != null
+                    ? userDatabaseRegistry.require(phase1.dbKey())
+                    : null;
+            SqlResultSet rs = sqlExecutionService.executeReadOnly(normalizedSql, targetDb);
             AssembledSqlSurface assembled = sqlViewAssembler.assemble(rs, rawTitle);
             scope.responseChars(assembled.compactJson().length());
             String emptyStateJson = objectMapper.writeValueAsString(Map.of());
@@ -125,10 +148,12 @@ public class SqlQueryService {
                 sqlQueryRecordRepository.saveAndFlush(
                         SqlQueryRecord.create(
                                 assistantMsg.getId(),
+                                "q1",
                                 sessionId,
                                 normalizedSql,
                                 assembled.title(),
-                                now
+                                now,
+                                phase1.dbKey()
                         )
                 );
                 scope.resultMessageId(assistantMsg.getId());
@@ -162,21 +187,22 @@ public class SqlQueryService {
             if (existingAssistant.isPresent()) {
                 return new Phase1Result(
                         userMsg,
+                        session.getDbKey(),
                         new GenerateUiResponse(
                                 ChatDtoMapper.toResponse(userMsg),
                                 ChatDtoMapper.toResponse(existingAssistant.get())
                         )
                 );
             }
-            return new Phase1Result(userMsg, null);
+            return new Phase1Result(userMsg, session.getDbKey(), null);
         }
 
         ChatMessage userMsg = messageRepository.saveAndFlush(
                 ChatMessage.createUserMessage(session, sqlText, clock.instant(), idempotencyKey)
         );
-        return new Phase1Result(userMsg, null);
+        return new Phase1Result(userMsg, session.getDbKey(), null);
     }
 
-    private record Phase1Result(ChatMessage userMessage, GenerateUiResponse replayResponse) {
+    private record Phase1Result(ChatMessage userMessage, String dbKey, GenerateUiResponse replayResponse) {
     }
 }

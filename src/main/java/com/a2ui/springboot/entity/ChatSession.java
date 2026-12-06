@@ -44,6 +44,9 @@ public class ChatSession {
     @Column(name = "client_request_id", updatable = false, unique = true)
     private UUID clientRequestId;
 
+    @Column(name = "db_key", nullable = false, updatable = false, length = 32, columnDefinition = "varchar(32) not null default 'dev'")
+    private String dbKey = "dev";
+
     @Version
     @Column(nullable = false)
     private long version;
@@ -63,13 +66,19 @@ public class ChatSession {
     }
 
     public static ChatSession open(String title, UUID clientRequestId) {
+        return open(title, clientRequestId, "dev");
+    }
+
+    public static ChatSession open(String title, UUID clientRequestId, String dbKey) {
         if (title == null || title.isBlank()) {
             throw new IllegalArgumentException("title must not be blank");
         }
+        String effectiveDbKey = (dbKey == null || dbKey.isBlank()) ? "dev" : dbKey.strip();
         ChatSession session = new ChatSession();
         session.title = title;
         session.status = ChatSessionStatus.OPEN;
         session.clientRequestId = clientRequestId;
+        session.dbKey = effectiveDbKey;
         return session;
     }
 
@@ -99,6 +108,10 @@ public class ChatSession {
 
     public UUID getClientRequestId() {
         return clientRequestId;
+    }
+
+    public String getDbKey() {
+        return dbKey;
     }
 
     public long getVersion() {

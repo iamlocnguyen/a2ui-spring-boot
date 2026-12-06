@@ -13,7 +13,8 @@ public record SqlQueryRecord(
         UUID sessionId,
         String sqlText,
         String title,
-        Instant createdAt
+        Instant createdAt,
+        String dbKey
 ) {
     public SqlQueryRecord {
         Objects.requireNonNull(surfaceMessageId, "surfaceMessageId must not be null");
@@ -22,6 +23,18 @@ public record SqlQueryRecord(
         Objects.requireNonNull(sqlText, "sqlText must not be null");
         Objects.requireNonNull(title, "title must not be null");
         Objects.requireNonNull(createdAt, "createdAt must not be null");
+        dbKey = (dbKey == null || dbKey.isBlank()) ? "dev" : dbKey.strip();
+    }
+
+    public SqlQueryRecord(
+            UUID surfaceMessageId,
+            String queryKey,
+            UUID sessionId,
+            String sqlText,
+            String title,
+            Instant createdAt
+    ) {
+        this(surfaceMessageId, queryKey, sessionId, sqlText, title, createdAt, "dev");
     }
 
     public static SqlQueryRecord create(
@@ -31,7 +44,7 @@ public record SqlQueryRecord(
             String title,
             Instant createdAt
     ) {
-        return new SqlQueryRecord(surfaceMessageId, "q1", sessionId, sqlText, title, createdAt);
+        return new SqlQueryRecord(surfaceMessageId, "q1", sessionId, sqlText, title, createdAt, "dev");
     }
 
     public static SqlQueryRecord create(
@@ -42,7 +55,19 @@ public record SqlQueryRecord(
             String title,
             Instant createdAt
     ) {
-        return new SqlQueryRecord(surfaceMessageId, queryKey, sessionId, sqlText, title, createdAt);
+        return new SqlQueryRecord(surfaceMessageId, queryKey, sessionId, sqlText, title, createdAt, "dev");
+    }
+
+    public static SqlQueryRecord create(
+            UUID surfaceMessageId,
+            String queryKey,
+            UUID sessionId,
+            String sqlText,
+            String title,
+            Instant createdAt,
+            String dbKey
+    ) {
+        return new SqlQueryRecord(surfaceMessageId, queryKey, sessionId, sqlText, title, createdAt, dbKey);
     }
 
     public UUID getSurfaceMessageId() {
@@ -67,5 +92,9 @@ public record SqlQueryRecord(
 
     public Instant getCreatedAt() {
         return createdAt;
+    }
+
+    public String getDbKey() {
+        return dbKey;
     }
 }

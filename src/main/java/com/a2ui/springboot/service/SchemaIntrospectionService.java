@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
@@ -60,6 +60,9 @@ public class SchemaIntrospectionService {
             WHERE k.contype = 'f' AND n.nspname = ?
             """;
 
+    private record CacheEntry(SchemaSnapshot snapshot) {
+    }
+
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate readOnlyTx;
     private final Clock clock;
@@ -68,9 +71,24 @@ public class SchemaIntrospectionService {
     private final int maxPromptChars;
     private final List<String> excludedTablePrefixes;
     private final List<String> sensitiveColumnTokens;
+    private final UserDatabaseRegistry userDatabaseRegistry;
 
-    private final AtomicReference<SchemaSnapshot> cache = new AtomicReference<>();
-    private final Object refreshLock = new Object();
+    private final ConcurrentHashMap<String, CacheEntry> cacheByDb = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> locksByDb = new ConcurrentHashMap<>();
+
+    public SchemaIntrospectionService(
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager,
+            Clock clock,
+            String schemaName,
+            long cacheTtlSeconds,
+            int maxPromptChars,
+            String excludedTablePrefixes,
+            String sensitiveColumnTokens
+    ) {
+        this(jdbcTemplate, transactionManager, clock, schemaName, cacheTtlSeconds,
+                maxPromptChars, excludedTablePrefixes, sensitiveColumnTokens, null);
+    }
 
     @Autowired
     public SchemaIntrospectionService(
@@ -81,7 +99,8 @@ public class SchemaIntrospectionService {
             @Value("${a2ui.sql.schema-cache-ttl-seconds:60}") long cacheTtlSeconds,
             @Value("${a2ui.sql.schema-prompt-max-chars:2500}") int maxPromptChars,
             @Value("${a2ui.sql.excluded-table-prefixes:flyway_}") String excludedTablePrefixes,
-            @Value("${a2ui.sql.sensitive-column-tokens:password,secret,api_key,token}") String sensitiveColumnTokens
+            @Value("${a2ui.sql.sensitive-column-tokens:password,secret,api_key,token}") String sensitiveColumnTokens,
+            @Autowired(required = false) UserDatabaseRegistry userDatabaseRegistry
     ) {
         this.jdbcTemplate = jdbcTemplate;
         TransactionTemplate tx = new TransactionTemplate(transactionManager);
@@ -95,34 +114,60 @@ public class SchemaIntrospectionService {
         this.maxPromptChars = Math.max(400, maxPromptChars);
         this.excludedTablePrefixes = parseCsvLower(excludedTablePrefixes);
         this.sensitiveColumnTokens = parseCsvLower(sensitiveColumnTokens);
+        this.userDatabaseRegistry = userDatabaseRegistry;
     }
 
     public SchemaSnapshot getSnapshot() {
-        SchemaSnapshot cached = cache.get();
-        Instant now = clock.instant();
-        if (cached != null && isFresh(cached, now)) {
-            return cached;
+        return getSnapshot(UserDatabaseRegistry.DEFAULT_KEY);
+    }
+
+    public SchemaSnapshot getSnapshot(String dbKey) {
+        String effectiveKey = (dbKey == null || dbKey.isBlank())
+                ? UserDatabaseRegistry.DEFAULT_KEY
+                : dbKey.strip();
+        JdbcTemplate targetJdbc = this.jdbcTemplate;
+        TransactionTemplate targetTx = this.readOnlyTx;
+        if (userDatabaseRegistry != null) {
+            UserDatabaseRegistry.UserDatabase db = userDatabaseRegistry.resolveOrDefault(effectiveKey);
+            effectiveKey = db.key();
+            targetJdbc = db.jdbcTemplate();
+            targetTx = db.readOnlyTx();
         }
-        synchronized (refreshLock) {
-            cached = cache.get();
+
+        CacheEntry entry = cacheByDb.get(effectiveKey);
+        Instant now = clock.instant();
+        if (entry != null && isFresh(entry.snapshot(), now)) {
+            return entry.snapshot();
+        }
+        Object lock = locksByDb.computeIfAbsent(effectiveKey, k -> new Object());
+        synchronized (lock) {
+            entry = cacheByDb.get(effectiveKey);
             now = clock.instant();
-            if (cached != null && isFresh(cached, now)) {
-                return cached;
+            if (entry != null && isFresh(entry.snapshot(), now)) {
+                return entry.snapshot();
             }
             try {
-                SchemaSnapshot fresh = fetchLiveSnapshot(now);
-                cache.set(fresh);
+                SchemaSnapshot fresh = fetchLiveSnapshot(targetJdbc, targetTx, now);
+                cacheByDb.put(effectiveKey, new CacheEntry(fresh));
                 return fresh;
             } catch (Exception ex) {
-                log.warn("Schema introspection failed ({}), falling back to stale/empty snapshot",
-                        ex.getClass().getSimpleName());
-                return cached != null ? cached : new SchemaSnapshot(List.of(), now);
+                log.warn("Schema introspection failed for db '{}' ({}), falling back to stale/empty snapshot",
+                        effectiveKey, ex.getClass().getSimpleName());
+                return entry != null ? entry.snapshot() : new SchemaSnapshot(List.of(), now);
             }
         }
     }
 
     public void invalidate() {
-        cache.set(null);
+        invalidate(UserDatabaseRegistry.DEFAULT_KEY);
+    }
+
+    public void invalidate(String dbKey) {
+        if (dbKey == null || dbKey.isBlank()) {
+            cacheByDb.clear();
+            return;
+        }
+        cacheByDb.remove(dbKey.strip());
     }
 
     public String formatForPrompt(SchemaSnapshot snapshot, String userPrompt) {
@@ -183,10 +228,10 @@ public class SchemaIntrospectionService {
         return out.toString();
     }
 
-    private SchemaSnapshot fetchLiveSnapshot(Instant capturedAt) {
-        return readOnlyTx.execute(status -> {
-            DataSource ds = jdbcTemplate.getDataSource();
-            JdbcTemplate bounded = ds != null ? new JdbcTemplate(ds) : jdbcTemplate;
+    private SchemaSnapshot fetchLiveSnapshot(JdbcTemplate targetJdbc, TransactionTemplate targetTx, Instant capturedAt) {
+        return targetTx.execute(status -> {
+            DataSource ds = targetJdbc.getDataSource();
+            JdbcTemplate bounded = ds != null ? new JdbcTemplate(ds) : targetJdbc;
             bounded.setQueryTimeout(3);
 
             Map<String, String> fkMap = new HashMap<>();

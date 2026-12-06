@@ -13,6 +13,16 @@ public record CreateChatSessionRequest(
                 regexp = "^(?!\\s*$)[^\\p{Cntrl}]+$",
                 message = "title must not be blank or contain control characters"
         )
-        String title
+        String title,
+
+        @Schema(description = "Optional user database key (defaults to 'dev')", example = "retail")
+        @Pattern(
+                regexp = "^[a-z][a-z0-9_]{1,31}$",
+                message = "dbKey must be 2-32 lowercase alphanumeric/underscore characters starting with a letter"
+        )
+        String dbKey
 ) {
+    public CreateChatSessionRequest(String title) {
+        this(title, null);
+    }
 }

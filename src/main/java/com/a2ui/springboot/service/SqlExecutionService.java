@@ -55,10 +55,21 @@ public class SqlExecutionService {
     }
 
     public SqlResultSet executeReadOnly(String rawSql) {
+        return executeReadOnly(rawSql, this.jdbcTemplate, this.readOnlyTx);
+    }
+
+    public SqlResultSet executeReadOnly(String rawSql, UserDatabaseRegistry.UserDatabase db) {
+        if (db == null) {
+            return executeReadOnly(rawSql);
+        }
+        return executeReadOnly(rawSql, db.jdbcTemplate(), db.readOnlyTx());
+    }
+
+    private SqlResultSet executeReadOnly(String rawSql, JdbcTemplate targetJdbc, TransactionTemplate targetTx) {
         String normalizedSql = SqlReadOnlyGuard.validateReadOnlySelect(rawSql);
         long startNanos = System.nanoTime();
         try {
-            SqlResultSet result = readOnlyTx.execute(status -> runInsideReadOnlyTx(normalizedSql, startNanos));
+            SqlResultSet result = targetTx.execute(status -> runInsideReadOnlyTx(targetJdbc, normalizedSql, startNanos));
             if (result == null) {
                 throw new InvalidSqlQueryException("SQL query returned no result metadata");
             }
@@ -70,12 +81,12 @@ public class SqlExecutionService {
         }
     }
 
-    private SqlResultSet runInsideReadOnlyTx(String normalizedSql, long startNanos) {
-        jdbcTemplate.execute("SET LOCAL TRANSACTION READ ONLY");
-        jdbcTemplate.execute("SET LOCAL statement_timeout = '" + SqlConstraints.STATEMENT_TIMEOUT_MS + "'");
-        jdbcTemplate.execute("SET LOCAL lock_timeout = '" + SqlConstraints.LOCK_TIMEOUT_MS + "'");
+    private SqlResultSet runInsideReadOnlyTx(JdbcTemplate targetJdbc, String normalizedSql, long startNanos) {
+        targetJdbc.execute("SET LOCAL TRANSACTION READ ONLY");
+        targetJdbc.execute("SET LOCAL statement_timeout = '" + SqlConstraints.STATEMENT_TIMEOUT_MS + "'");
+        targetJdbc.execute("SET LOCAL lock_timeout = '" + SqlConstraints.LOCK_TIMEOUT_MS + "'");
 
-        JdbcTemplate bounded = new JdbcTemplate(jdbcTemplate.getDataSource());
+        JdbcTemplate bounded = new JdbcTemplate(targetJdbc.getDataSource());
         bounded.setMaxRows(SqlConstraints.MAX_ROWS + 1);
         bounded.setQueryTimeout(Math.max(1, SqlConstraints.STATEMENT_TIMEOUT_MS / 1000));
 
