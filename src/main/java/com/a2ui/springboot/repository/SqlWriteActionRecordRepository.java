@@ -76,6 +76,37 @@ public class SqlWriteActionRecordRepository {
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
     }
 
+    public List<SqlWriteActionRecord> findAllBySurfaceMessageIdAndSessionId(UUID surfaceMessageId, UUID sessionId) {
+        return jdbcTemplate.query(
+                """
+                SELECT surface_message_id, action_key, db_key, session_id, sql_text, param_names, created_at
+                FROM sql_write_action
+                WHERE surface_message_id = ? AND session_id = ?
+                ORDER BY action_key ASC
+                """,
+                (rs, rowNum) -> {
+                    String rawParams = rs.getString("param_names");
+                    List<String> params = (rawParams == null || rawParams.isBlank())
+                            ? List.of()
+                            : Arrays.stream(rawParams.split(","))
+                                    .map(String::strip)
+                                    .filter(s -> !s.isEmpty())
+                                    .toList();
+                    return new SqlWriteActionRecord(
+                            rs.getObject("surface_message_id", UUID.class),
+                            rs.getString("action_key"),
+                            rs.getObject("session_id", UUID.class),
+                            rs.getString("db_key"),
+                            rs.getString("sql_text"),
+                            params,
+                            rs.getTimestamp("created_at").toInstant()
+                    );
+                },
+                surfaceMessageId,
+                sessionId
+        );
+    }
+
     public void deleteAllInBatch() {
         jdbcTemplate.update("DELETE FROM sql_write_action");
     }

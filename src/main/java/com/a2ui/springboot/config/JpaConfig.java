@@ -65,6 +65,47 @@ public class JpaConfig {
                     )
                     """);
             jdbc.execute("CREATE INDEX IF NOT EXISTS ix_sql_write_action_session_id ON sql_write_action (session_id, surface_message_id)");
+            jdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS ui_template (
+                        id UUID PRIMARY KEY,
+                        db_key VARCHAR(32) NOT NULL DEFAULT 'dev',
+                        name VARCHAR(80) NOT NULL,
+                        name_normalized VARCHAR(80) NOT NULL,
+                        document JSONB NOT NULL,
+                        initial_state JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        pinned BOOLEAN NOT NULL DEFAULT FALSE,
+                        source_session_id UUID,
+                        source_message_id UUID,
+                        source_revision BIGINT NOT NULL DEFAULT 0,
+                        client_request_id VARCHAR(128),
+                        created_at TIMESTAMPTZ NOT NULL,
+                        updated_at TIMESTAMPTZ NOT NULL
+                    )
+                    """);
+            jdbc.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_ui_template_pinned ON ui_template (db_key) WHERE pinned");
+            jdbc.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_ui_template_name ON ui_template (db_key, name_normalized)");
+            jdbc.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_ui_template_request ON ui_template (client_request_id) WHERE client_request_id IS NOT NULL");
+            jdbc.execute("CREATE INDEX IF NOT EXISTS ix_ui_template_list ON ui_template (db_key, updated_at DESC, id)");
+            jdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS template_sql_query (
+                        template_id UUID NOT NULL REFERENCES ui_template(id) ON DELETE CASCADE,
+                        query_key VARCHAR(16) NOT NULL DEFAULT 'q1',
+                        db_key VARCHAR(32) NOT NULL DEFAULT 'dev',
+                        sql_text TEXT NOT NULL,
+                        title VARCHAR(120) NOT NULL,
+                        PRIMARY KEY (template_id, query_key)
+                    )
+                    """);
+            jdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS template_sql_write_action (
+                        template_id UUID NOT NULL REFERENCES ui_template(id) ON DELETE CASCADE,
+                        action_key VARCHAR(16) NOT NULL DEFAULT 'w1',
+                        db_key VARCHAR(32) NOT NULL DEFAULT 'dev',
+                        sql_text TEXT NOT NULL,
+                        param_names TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (template_id, action_key)
+                    )
+                    """);
         };
     }
 }
