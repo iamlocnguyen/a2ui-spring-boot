@@ -40,7 +40,7 @@ public class SchemaIntrospectionService {
     private static final int MAX_COLS_PER_TABLE = 20;
 
     private static final String COLUMNS_SQL = """
-            SELECT c.table_name, c.column_name, c.data_type, c.is_nullable
+            SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, c.column_default
             FROM information_schema.columns c
             JOIN information_schema.tables t USING (table_schema, table_name)
             WHERE c.table_schema = ? AND t.table_type = 'BASE TABLE'
@@ -254,6 +254,7 @@ public class SchemaIntrospectionService {
                 String col = rs.getString("column_name");
                 String dataType = rs.getString("data_type");
                 String nullableStr = rs.getString("is_nullable");
+                String colDefault = rs.getString("column_default");
                 if (!isSafeIdent(table) || !isSafeIdent(col)) {
                     return;
                 }
@@ -262,8 +263,9 @@ public class SchemaIntrospectionService {
                 }
                 String fkTarget = fkMap.get(table + "." + col);
                 boolean nullable = "YES".equalsIgnoreCase(nullableStr);
+                boolean hasDefault = colDefault != null && !colDefault.isBlank();
                 byTable.computeIfAbsent(table, k -> new ArrayList<>())
-                        .add(new ColumnInfo(col, abbreviateType(dataType), nullable, fkTarget));
+                        .add(new ColumnInfo(col, abbreviateType(dataType), nullable, fkTarget, hasDefault));
             }, schemaName);
 
             List<TableInfo> tables = new ArrayList<>(byTable.size());

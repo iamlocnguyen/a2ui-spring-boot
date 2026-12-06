@@ -426,7 +426,54 @@ public class A2uiValidator {
             }
             case TABLE_COLUMNS -> canonicalizeTableColumns(rawVal, prop);
             case TABLE_ROWS -> canonicalizeTableRows(rawVal, prop);
+            case LABEL_NUMBER_PAIRS -> canonicalizeLabelNumberPairs(rawVal, prop);
         };
+    }
+
+    private ArrayNode canonicalizeLabelNumberPairs(JsonNode rawVal, A2uiPropSpec prop) {
+        if (!rawVal.isArray() || rawVal.isEmpty()) {
+            throw invalid(prop.name() + " must be a non-empty array of [label, number] pairs");
+        }
+        int maxItems = prop.maxItems() != null ? prop.maxItems() : 12;
+        if (rawVal.size() > maxItems) {
+            throw invalid(prop.name() + " exceeds max " + maxItems + " items");
+        }
+        int maxLabelLen = prop.maxLength() != null ? prop.maxLength() : 32;
+        double minVal = prop.minInt() != null ? prop.minInt() : 0.0;
+        double maxVal = prop.maxInt() != null ? prop.maxInt() : 1_000_000_000.0;
+
+        ArrayNode out = objectMapper.createArrayNode();
+        for (int i = 0; i < rawVal.size(); i++) {
+            JsonNode pair = rawVal.get(i);
+            if (pair == null || !pair.isArray() || pair.size() != 2) {
+                throw invalid(prop.name() + "[" + i + "] must be [label, number]");
+            }
+            JsonNode labelNode = pair.get(0);
+            JsonNode numNode = pair.get(1);
+            if (labelNode == null || !labelNode.isString()) {
+                throw invalid(prop.name() + "[" + i + "] label must be a string");
+            }
+            String label = validateString(labelNode.asString(), prop.name() + ".label", maxLabelLen, false).strip();
+            if (label.isEmpty()) {
+                throw invalid(prop.name() + "[" + i + "] label must not be blank");
+            }
+            if (numNode == null || !numNode.isNumber()) {
+                throw invalid(prop.name() + "[" + i + "] value must be a finite number");
+            }
+            double val = numNode.doubleValue();
+            if (!Double.isFinite(val) || val < minVal || val > maxVal) {
+                throw invalid(prop.name() + "[" + i + "] value out of range [" + minVal + ", " + maxVal + "]");
+            }
+            ArrayNode pairOut = objectMapper.createArrayNode();
+            pairOut.add(label);
+            if (numNode.isIntegralNumber()) {
+                pairOut.add(numNode.longValue());
+            } else {
+                pairOut.add(numNode.decimalValue().stripTrailingZeros());
+            }
+            out.add(pairOut);
+        }
+        return out;
     }
 
     private ArrayNode canonicalizeTableColumns(JsonNode rawVal, A2uiPropSpec prop) {

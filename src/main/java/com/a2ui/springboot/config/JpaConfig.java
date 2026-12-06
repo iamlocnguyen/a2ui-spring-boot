@@ -52,6 +52,19 @@ public class JpaConfig {
             jdbc.execute("ALTER TABLE IF EXISTS sql_query DROP CONSTRAINT IF EXISTS sql_query_pkey");
             jdbc.execute("ALTER TABLE IF EXISTS sql_query ADD CONSTRAINT sql_query_pkey PRIMARY KEY (surface_message_id, query_key)");
             jdbc.execute("CREATE INDEX IF NOT EXISTS ix_sql_query_session_id ON sql_query (session_id, surface_message_id)");
+            jdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS sql_write_action (
+                        surface_message_id UUID NOT NULL,
+                        action_key VARCHAR(16) NOT NULL DEFAULT 'w1',
+                        db_key VARCHAR(32) NOT NULL DEFAULT 'dev',
+                        session_id UUID NOT NULL,
+                        sql_text TEXT NOT NULL,
+                        param_names TEXT NOT NULL DEFAULT '',
+                        created_at TIMESTAMPTZ NOT NULL,
+                        PRIMARY KEY (surface_message_id, action_key)
+                    )
+                    """);
+            jdbc.execute("CREATE INDEX IF NOT EXISTS ix_sql_write_action_session_id ON sql_write_action (session_id, surface_message_id)");
         };
     }
 }

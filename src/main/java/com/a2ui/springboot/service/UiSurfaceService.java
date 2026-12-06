@@ -317,9 +317,10 @@ public class UiSurfaceService {
         String compactDocJson = toCompactDocJson(surface.getDocument());
         Set<String> lockedOnce = loadLockedOnceButtonIds(sessionId, surfaceMessageId);
 
-        ChatMessage userMsg = messageRepository.saveAndFlush(
-                ChatMessage.createUserMessage(session, "/edit " + prompt, clock.instant(), idempotencyKey)
-        );
+        ChatMessage userMsg = messageRepository.findBySession_IdAndClientRequestId(sessionId, idempotencyKey)
+                .orElseGet(() -> messageRepository.saveAndFlush(
+                        ChatMessage.createUserMessage(session, "/edit " + prompt, clock.instant(), idempotencyKey)
+                ));
         return new EditPhase1(
                 userMsg,
                 compactDocJson,
@@ -364,9 +365,10 @@ public class UiSurfaceService {
         merged = mergeOptionalClientState(merged, clientStateDelta);
         Set<String> lockedOnce = loadLockedOnceButtonIds(sessionId, surfaceMessageId);
 
-        ChatMessage userMsg = messageRepository.saveAndFlush(
-                ChatMessage.createUserMessage(session, prompt, clock.instant(), idempotencyKey)
-        );
+        ChatMessage userMsg = messageRepository.findBySession_IdAndClientRequestId(sessionId, idempotencyKey)
+                .orElseGet(() -> messageRepository.saveAndFlush(
+                        ChatMessage.createUserMessage(session, prompt, clock.instant(), idempotencyKey)
+                ));
         return new EditPhase1(
                 userMsg,
                 null,

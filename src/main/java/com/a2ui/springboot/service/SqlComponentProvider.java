@@ -5,6 +5,7 @@ import com.a2ui.springboot.service.A2uiComponentSpec.ChildPolicy;
 import com.a2ui.springboot.service.A2uiComponentSpec.InputKind;
 import com.a2ui.springboot.service.LlmException.ErrorCode;
 import java.util.List;
+import java.util.Map;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.JsonNode;
 
@@ -34,7 +35,10 @@ public class SqlComponentProvider implements A2uiComponentProvider {
                                         .withAlias("rw"),
                                 A2uiPropSpec.bool("truncated", false).withAlias("tr"),
                                 A2uiPropSpec.integer("hiddenCols", 0, 1000, 0).withAlias("hc"),
-                                A2uiPropSpec.integer("elapsedMs", 0, 600000, 0).withAlias("ms")
+                                A2uiPropSpec.integer("elapsedMs", 0, 600000, 0).withAlias("ms"),
+                                A2uiPropSpec.enumOf("layout", "table", "table", "cards")
+                                        .withAlias("ly")
+                                        .withEnumAliases(Map.of("table", "t", "cards", "c"))
                         ),
                         props -> {
                             JsonNode cols = props.get("columns");

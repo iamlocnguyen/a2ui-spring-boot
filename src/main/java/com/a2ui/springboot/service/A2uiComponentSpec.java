@@ -32,7 +32,8 @@ public record A2uiComponentSpec(
         NONE,
         STRING,
         BOOLEAN,
-        OPTION
+        OPTION,
+        NUMBER
     }
 
     @FunctionalInterface

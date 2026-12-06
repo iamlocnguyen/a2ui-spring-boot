@@ -69,6 +69,28 @@ public class SqlQueryRecordRepository {
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
     }
 
+    public List<SqlQueryRecord> findAllBySurfaceMessageIdAndSessionId(UUID surfaceMessageId, UUID sessionId) {
+        return jdbcTemplate.query(
+                """
+                SELECT surface_message_id, query_key, db_key, session_id, sql_text, title, created_at
+                FROM sql_query
+                WHERE surface_message_id = ? AND session_id = ?
+                ORDER BY query_key ASC
+                """,
+                (rs, rowNum) -> new SqlQueryRecord(
+                        rs.getObject("surface_message_id", UUID.class),
+                        rs.getString("query_key"),
+                        rs.getObject("session_id", UUID.class),
+                        rs.getString("sql_text"),
+                        rs.getString("title"),
+                        rs.getTimestamp("created_at").toInstant(),
+                        rs.getString("db_key")
+                ),
+                surfaceMessageId,
+                sessionId
+        );
+    }
+
     public void deleteAllInBatch() {
         jdbcTemplate.update("DELETE FROM sql_query");
     }

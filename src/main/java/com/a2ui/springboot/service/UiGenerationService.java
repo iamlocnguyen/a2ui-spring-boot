@@ -16,7 +16,11 @@ import com.a2ui.springboot.repository.UiSurfaceRepository;
 import com.a2ui.springboot.service.A2uiResponseClassifier.Classification;
 import com.a2ui.springboot.service.A2uiResponseClassifier.Kind;
 import com.a2ui.springboot.service.LlmException.ErrorCode;
+import com.a2ui.springboot.dto.WriteSpec;
+import com.a2ui.springboot.entity.SqlWriteActionRecord;
+import com.a2ui.springboot.repository.SqlWriteActionRecordRepository;
 import com.a2ui.springboot.service.SqlExecutionService.SqlResultSet;
+import com.a2ui.springboot.service.SqlWriteGuard.ValidatedWrite;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -61,6 +65,7 @@ public class UiGenerationService {
     private final SchemaIntrospectionService schemaIntrospectionService;
     private final A2uiPromptBuilder promptBuilder;
     private final UserDatabaseRegistry userDatabaseRegistry;
+    private final SqlWriteActionRecordRepository sqlWriteActionRecordRepository;
     private final A2uiResponseClassifier classifier = new A2uiResponseClassifier();
 
     private final ConcurrentHashMap<UUID, Boolean> inFlightBySession = new ConcurrentHashMap<>();
@@ -139,6 +144,29 @@ public class UiGenerationService {
         );
     }
 
+    public UiGenerationService(
+            ChatSessionRepository sessionRepository,
+            ChatMessageRepository messageRepository,
+            UiSurfaceRepository surfaceRepository,
+            TransactionTemplate transactionTemplate,
+            LlmClient llmClient,
+            A2uiValidator validator,
+            ObjectMapper objectMapper,
+            Clock clock,
+            SqlExecutionService sqlExecutionService,
+            SqlViewAssembler sqlViewAssembler,
+            SqlQueryRecordRepository sqlQueryRecordRepository,
+            SchemaIntrospectionService schemaIntrospectionService,
+            A2uiPromptBuilder promptBuilder,
+            UserDatabaseRegistry userDatabaseRegistry
+    ) {
+        this(
+                sessionRepository, messageRepository, surfaceRepository, transactionTemplate,
+                llmClient, validator, objectMapper, clock, sqlExecutionService, sqlViewAssembler,
+                sqlQueryRecordRepository, schemaIntrospectionService, promptBuilder, userDatabaseRegistry, null
+        );
+    }
+
     @Autowired
     public UiGenerationService(
             ChatSessionRepository sessionRepository,
@@ -154,7 +182,8 @@ public class UiGenerationService {
             SqlQueryRecordRepository sqlQueryRecordRepository,
             SchemaIntrospectionService schemaIntrospectionService,
             A2uiPromptBuilder promptBuilder,
-            @Autowired(required = false) UserDatabaseRegistry userDatabaseRegistry
+            @Autowired(required = false) UserDatabaseRegistry userDatabaseRegistry,
+            @Autowired(required = false) SqlWriteActionRecordRepository sqlWriteActionRecordRepository
     ) {
         this.sessionRepository = sessionRepository;
         this.messageRepository = messageRepository;
@@ -170,6 +199,7 @@ public class UiGenerationService {
         this.schemaIntrospectionService = schemaIntrospectionService;
         this.promptBuilder = promptBuilder != null ? promptBuilder : new A2uiPromptBuilder(validator.catalog());
         this.userDatabaseRegistry = userDatabaseRegistry;
+        this.sqlWriteActionRecordRepository = sqlWriteActionRecordRepository;
     }
 
     public GenerateUiResponse generate(UUID sessionId, String rawPrompt, String rawIdempotencyKey) {
@@ -298,6 +328,22 @@ public class UiGenerationService {
                         );
                     }
                 }
+                if (sqlWriteActionRecordRepository != null && !generated.writes().isEmpty()) {
+                    for (Map.Entry<String, ValidatedWrite> entry : generated.writes().entrySet()) {
+                        ValidatedWrite vw = entry.getValue();
+                        sqlWriteActionRecordRepository.saveAndFlush(
+                                SqlWriteActionRecord.create(
+                                        assistantMsg.getId(),
+                                        entry.getKey(),
+                                        sessionId,
+                                        phase1.dbKey(),
+                                        vw.normalizedSql(),
+                                        vw.paramNames(),
+                                        now
+                                )
+                        );
+                    }
+                }
                 scope.resultMessageId(assistantMsg.getId());
                 return new GenerateUiResponse(
                         ChatDtoMapper.toResponse(phase1.userMessage()),
@@ -348,6 +394,7 @@ public class UiGenerationService {
         String step1Repair = null;
         Map<String, SqlResultSet> executedResults = null;
         List<QuerySpec> normalizedQueries = List.of();
+        Map<String, ValidatedWrite> validatedWrites = Map.of();
 
         // Step 1: Plan / direct UI (at most 1 initial + 1 shared repair)
         for (int attempt = 0; attempt < 2; attempt++) {
@@ -355,7 +402,17 @@ public class UiGenerationService {
             Duration callTimeout = budget.nextCallTimeout(PER_LLM_CALL_CAP);
             String sysPrompt = promptBuilder.buildCompactPrompt(schema, schemaSummary, step1Repair);
             String usrPrompt = promptBuilder.buildUserPrompt(context, prompt, PromptMode.COMPACT, step1Repair);
-            JsonNode raw = llmClient.generateWithPrompts(sysPrompt, usrPrompt, callTimeout, llmId);
+            JsonNode raw;
+            try {
+                raw = llmClient.generateWithPrompts(sysPrompt, usrPrompt, callTimeout, llmId);
+            } catch (LlmException ex) {
+                if (ex.getErrorCode() == ErrorCode.INVALID_OUTPUT && budget.tryConsumeRepair()) {
+                    scope.retryCount(budget.repairsUsed());
+                    step1Repair = "FIX: [MALFORMED_JSON -> return ONLY one minified valid JSON object, no markdown]";
+                    continue;
+                }
+                throw ex;
+            }
 
             Classification cls = classifier.classify(raw);
             if (cls.kind() == Kind.UI) {
@@ -363,7 +420,7 @@ public class UiGenerationService {
                     String compact = SlotHydrator.validateSkeletonAndHydrate(
                             raw, Map.of(), objectMapper, sqlViewAssembler, validator
                     );
-                    return new GeneratedSurfaceResult(compact, List.of());
+                    return new GeneratedSurfaceResult(compact, List.of(), Map.of());
                 } catch (LlmException ex) {
                     if (ex.getErrorCode() == ErrorCode.INVALID_OUTPUT && budget.tryConsumeRepair()) {
                         scope.retryCount(budget.repairsUsed());
@@ -399,9 +456,14 @@ public class UiGenerationService {
 
             try {
                 List<QuerySpec> validated = validateAllQueriesAtomically(cls.queries());
-                budget.beforeFetch();
-                Map<String, SqlResultSet> results = executeAllQueries(validated, dbKey);
+                Map<String, ValidatedWrite> writesMap = validateAllWritesAtomically(cls.writes(), schema);
+                Map<String, SqlResultSet> results = Map.of();
+                if (!validated.isEmpty()) {
+                    results = executeAllQueries(validated, dbKey);
+                    budget.beforeFetch();
+                }
                 normalizedQueries = validated;
+                validatedWrites = writesMap;
                 executedResults = results;
                 break;
             } catch (InvalidSqlQueryException | SqlTimeoutException ex) {
@@ -427,9 +489,19 @@ public class UiGenerationService {
             budget.beforeLlmCall();
             Duration callTimeout = budget.nextCallTimeout(PER_LLM_CALL_CAP);
             String composeUser = promptBuilder.buildComposeUserPrompt(
-                    prompt, executedResults, nonce, objectMapper, step2Repair
+                    prompt, executedResults, validatedWrites, nonce, objectMapper, step2Repair
             );
-            JsonNode raw = llmClient.generateWithPrompts(composeSystem, composeUser, callTimeout, llmId);
+            JsonNode raw;
+            try {
+                raw = llmClient.generateWithPrompts(composeSystem, composeUser, callTimeout, llmId);
+            } catch (LlmException ex) {
+                if (ex.getErrorCode() == ErrorCode.INVALID_OUTPUT && budget.tryConsumeRepair()) {
+                    scope.retryCount(budget.repairsUsed());
+                    step2Repair = "FIX: [MALFORMED_JSON -> return ONLY one minified valid compact v:1 JSON object, no markdown]";
+                    continue;
+                }
+                throw ex;
+            }
             Classification cls = classifier.classify(raw);
             if (cls.kind() != Kind.UI) {
                 String hint = cls.kind() == Kind.DATA_REQUEST
@@ -447,7 +519,7 @@ public class UiGenerationService {
                 String compact = SlotHydrator.validateSkeletonAndHydrate(
                         raw, executedResults, objectMapper, sqlViewAssembler, validator
                 );
-                return new GeneratedSurfaceResult(compact, normalizedQueries);
+                return new GeneratedSurfaceResult(compact, normalizedQueries, validatedWrites);
             } catch (LlmException ex) {
                 if (ex.getErrorCode() == ErrorCode.INVALID_OUTPUT && budget.tryConsumeRepair()) {
                     scope.retryCount(budget.repairsUsed());
@@ -488,12 +560,29 @@ public class UiGenerationService {
     }
 
     private static List<QuerySpec> validateAllQueriesAtomically(List<QuerySpec> rawSpecs) {
+        if (rawSpecs == null || rawSpecs.isEmpty()) {
+            return List.of();
+        }
         List<QuerySpec> out = new ArrayList<>(rawSpecs.size());
         for (QuerySpec spec : rawSpecs) {
             String normalized = SqlReadOnlyGuard.validateReadOnlySelect(spec.sql());
             out.add(new QuerySpec(spec.id(), normalized));
         }
         return List.copyOf(out);
+    }
+
+    private static Map<String, ValidatedWrite> validateAllWritesAtomically(
+            List<WriteSpec> rawWrites,
+            SchemaSnapshot schema
+    ) {
+        if (rawWrites == null || rawWrites.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, ValidatedWrite> out = new LinkedHashMap<>();
+        for (WriteSpec spec : rawWrites) {
+            out.put(spec.id(), SqlWriteGuard.validateWriteDml(spec.sql(), schema));
+        }
+        return Map.copyOf(out);
     }
 
     private Map<String, SqlResultSet> executeAllQueries(List<QuerySpec> specs, String dbKey) {
@@ -575,8 +664,12 @@ public class UiGenerationService {
 
     private record GeneratedSurfaceResult(
             String compactPayload,
-            List<QuerySpec> queries
+            List<QuerySpec> queries,
+            Map<String, ValidatedWrite> writes
     ) {
+        GeneratedSurfaceResult(String compactPayload, List<QuerySpec> queries) {
+            this(compactPayload, queries, Map.of());
+        }
     }
 
     private record Phase1Result(

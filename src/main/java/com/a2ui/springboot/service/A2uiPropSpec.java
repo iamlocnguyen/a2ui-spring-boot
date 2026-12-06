@@ -36,7 +36,8 @@ public record A2uiPropSpec(
         OPTIONS,
         STRING_MAP,
         TABLE_COLUMNS,
-        TABLE_ROWS
+        TABLE_ROWS,
+        LABEL_NUMBER_PAIRS
     }
 
     public static final Pattern ALIAS_PATTERN = Pattern.compile("^[a-z][a-z0-9]{0,7}$");
@@ -185,6 +186,13 @@ public record A2uiPropSpec(
         );
     }
 
+    public static A2uiPropSpec requiredInteger(String name, int min, int max) {
+        return new A2uiPropSpec(
+                name, null, PropType.INTEGER, true, false, false,
+                null, min, max, null, List.of(), Map.of(), null
+        );
+    }
+
     public static A2uiPropSpec enumOf(String name, String defaultValue, String... values) {
         return new A2uiPropSpec(
                 name, null, PropType.ENUM, false, true, false,
@@ -217,6 +225,13 @@ public record A2uiPropSpec(
         return new A2uiPropSpec(
                 name, null, PropType.TABLE_ROWS, true, false, true,
                 maxCellLength, null, null, maxRows, List.of(), Map.of(), null
+        );
+    }
+
+    public static A2uiPropSpec labelNumberPairs(String name, int maxItems, int maxLabelLength, int maxValue) {
+        return new A2uiPropSpec(
+                name, null, PropType.LABEL_NUMBER_PAIRS, true, true, false,
+                maxLabelLength, 0, maxValue, maxItems, List.of(), Map.of(), null
         );
     }
 }

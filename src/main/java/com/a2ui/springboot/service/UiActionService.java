@@ -18,7 +18,11 @@ import com.a2ui.springboot.repository.UiPatchLogRepository;
 import com.a2ui.springboot.repository.UiSurfaceRepository;
 import com.a2ui.springboot.service.A2uiComponentSpec.InputKind;
 import com.a2ui.springboot.service.A2uiPatchEngine.AppliedPatchResult;
+import com.a2ui.springboot.dto.SchemaSnapshot;
+import com.a2ui.springboot.entity.SqlWriteActionRecord;
+import com.a2ui.springboot.repository.SqlWriteActionRecordRepository;
 import com.a2ui.springboot.service.SqlExecutionService.SqlResultSet;
+import com.a2ui.springboot.service.SqlExecutionService.WriteResult;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -56,6 +60,8 @@ public class UiActionService {
     private final SqlExecutionService sqlExecutionService;
     private final SqlViewAssembler sqlViewAssembler;
     private final UserDatabaseRegistry userDatabaseRegistry;
+    private final SqlWriteActionRecordRepository sqlWriteActionRecordRepository;
+    private final SchemaIntrospectionService schemaIntrospectionService;
 
     public UiActionService(
             ChatSessionRepository sessionRepository,
@@ -110,6 +116,25 @@ public class UiActionService {
                 sqlExecutionService, sqlViewAssembler, null);
     }
 
+    public UiActionService(
+            ChatSessionRepository sessionRepository,
+            ChatMessageRepository messageRepository,
+            UiSurfaceRepository surfaceRepository,
+            UiPatchLogRepository patchLogRepository,
+            A2uiValidator validator,
+            A2uiPatchEngine patchEngine,
+            ObjectMapper objectMapper,
+            Clock clock,
+            SqlQueryRecordRepository sqlQueryRecordRepository,
+            SqlExecutionService sqlExecutionService,
+            SqlViewAssembler sqlViewAssembler,
+            UserDatabaseRegistry userDatabaseRegistry
+    ) {
+        this(sessionRepository, messageRepository, surfaceRepository, patchLogRepository,
+                validator, patchEngine, objectMapper, clock, sqlQueryRecordRepository,
+                sqlExecutionService, sqlViewAssembler, userDatabaseRegistry, null, null);
+    }
+
     @Autowired
     public UiActionService(
             ChatSessionRepository sessionRepository,
@@ -123,7 +148,9 @@ public class UiActionService {
             SqlQueryRecordRepository sqlQueryRecordRepository,
             SqlExecutionService sqlExecutionService,
             SqlViewAssembler sqlViewAssembler,
-            @Autowired(required = false) UserDatabaseRegistry userDatabaseRegistry
+            @Autowired(required = false) UserDatabaseRegistry userDatabaseRegistry,
+            @Autowired(required = false) SqlWriteActionRecordRepository sqlWriteActionRecordRepository,
+            @Autowired(required = false) SchemaIntrospectionService schemaIntrospectionService
     ) {
         this.sessionRepository = sessionRepository;
         this.messageRepository = messageRepository;
@@ -137,6 +164,8 @@ public class UiActionService {
         this.sqlExecutionService = sqlExecutionService;
         this.sqlViewAssembler = sqlViewAssembler;
         this.userDatabaseRegistry = userDatabaseRegistry;
+        this.sqlWriteActionRecordRepository = sqlWriteActionRecordRepository;
+        this.schemaIntrospectionService = schemaIntrospectionService;
     }
 
     @Transactional
@@ -214,8 +243,10 @@ public class UiActionService {
 
         Map<String, Object> sanitizedValues = validateValues(request.values(), metadata.inputFields());
 
-        List<ObjectNode> extraUiPatches = List.of();
+        List<ObjectNode> extraUiPatches = new ArrayList<>();
+        String writeSummarySuffix = "";
         Matcher refreshMatcher = Pattern.compile("^sql_refresh(?:_(q[1-9]))?$").matcher(buttonSpec.action());
+        Matcher writeMatcher = Pattern.compile("^sql_write(?:_(w[1-9]))?$").matcher(buttonSpec.action());
         if (refreshMatcher.matches()) {
             if (sqlQueryRecordRepository == null || sqlExecutionService == null || sqlViewAssembler == null) {
                 throw new InvalidUiActionException("SQL refresh is not available");
@@ -240,7 +271,50 @@ public class UiActionService {
                     ? userDatabaseRegistry.require(sqlRecord.getDbKey())
                     : null;
             SqlResultSet refreshed = sqlExecutionService.executeReadOnly(safeSql, targetDb);
-            extraUiPatches = sqlViewAssembler.buildRefreshUiPatch(refreshed, tableIds, metaId);
+            extraUiPatches.addAll(sqlViewAssembler.buildRefreshUiPatch(refreshed, tableIds, metaId));
+        } else if (writeMatcher.matches()) {
+            if (sqlWriteActionRecordRepository == null || sqlExecutionService == null) {
+                throw new InvalidUiActionException("SQL write action is not available");
+            }
+            String actionKey = writeMatcher.group(1) != null ? writeMatcher.group(1) : "w1";
+            SqlWriteActionRecord writeRecord = sqlWriteActionRecordRepository
+                    .findBySurfaceMessageIdAndSessionIdAndActionKey(surfaceMessageId, sessionId, actionKey)
+                    .orElseThrow(() -> new InvalidUiActionException("No SQL write '" + actionKey + "' is bound to this surface"));
+
+            String sessionDbKey = session.getDbKey() != null ? session.getDbKey() : UserDatabaseRegistry.DEFAULT_KEY;
+            if (!sessionDbKey.equals(writeRecord.dbKey())) {
+                throw new DatabaseMismatchException(writeRecord.dbKey(), sessionDbKey);
+            }
+            UserDatabaseRegistry.UserDatabase targetDb = userDatabaseRegistry != null
+                    ? userDatabaseRegistry.require(writeRecord.dbKey())
+                    : null;
+            SchemaSnapshot schema = schemaIntrospectionService != null
+                    ? schemaIntrospectionService.getSnapshot(writeRecord.dbKey())
+                    : null;
+
+            Map<String, Object> mergedParams = mergeSurfaceStateAndInputs(lockedSurface, sanitizedValues);
+            WriteResult writeResult = sqlExecutionService.executeWrite(
+                    writeRecord.sqlText(),
+                    mergedParams,
+                    schema,
+                    targetDb
+            );
+            writeSummarySuffix = " (" + writeResult.affectedRows() + " row(s) affected)";
+
+            if (sqlQueryRecordRepository != null && sqlViewAssembler != null && lockedSurface != null) {
+                String canonicalDocJson = lockedSurface.getDocument();
+                List<SqlQueryRecord> boundQueries = sqlQueryRecordRepository
+                        .findAllBySurfaceMessageIdAndSessionId(surfaceMessageId, sessionId);
+                for (SqlQueryRecord qRec : boundQueries) {
+                    List<String> tableIds = findBoundTableIds(canonicalDocJson, qRec.getQueryKey());
+                    if (!tableIds.isEmpty()) {
+                        String metaId = findMetaBadgeId(canonicalDocJson, qRec.getQueryKey());
+                        String safeSql = SqlReadOnlyGuard.validateReadOnlySelect(qRec.getSqlText());
+                        SqlResultSet refreshed = sqlExecutionService.executeReadOnly(safeSql, targetDb);
+                        extraUiPatches.addAll(sqlViewAssembler.buildRefreshUiPatch(refreshed, tableIds, metaId));
+                    }
+                }
+            }
         }
 
         Map<String, Object> actionPayload = new LinkedHashMap<>();
@@ -251,7 +325,7 @@ public class UiActionService {
 
         String serializedPayload = objectMapper.writeValueAsString(actionPayload);
         scope.responseChars(serializedPayload.length());
-        String summary = buildSummary(buttonSpec.action(), sanitizedValues);
+        String summary = buildSummary(buttonSpec.action(), sanitizedValues) + writeSummarySuffix;
         Instant now = clock.instant();
 
         ChatMessage saved = messageRepository.saveAndFlush(
@@ -466,8 +540,37 @@ public class UiActionService {
                 }
                 yield s;
             }
+            case NUMBER -> {
+                if (!(val instanceof Number n) || !Double.isFinite(n.doubleValue())) {
+                    throw new InvalidUiActionException("Input '" + key + "' must be a finite number");
+                }
+                yield n;
+            }
             case NONE -> throw new InvalidUiActionException("Component '" + key + "' does not accept values");
         };
+    }
+
+    private Map<String, Object> mergeSurfaceStateAndInputs(
+            UiSurface lockedSurface,
+            Map<String, Object> sanitizedValues
+    ) {
+        Map<String, Object> merged = new LinkedHashMap<>();
+        if (lockedSurface != null && lockedSurface.getState() != null && !lockedSurface.getState().isBlank()) {
+            try {
+                JsonNode stateNode = objectMapper.readTree(lockedSurface.getState());
+                if (stateNode.isObject()) {
+                    for (Map.Entry<String, JsonNode> field : stateNode.properties()) {
+                        merged.put(field.getKey(), objectMapper.treeToValue(field.getValue(), Object.class));
+                    }
+                }
+            } catch (Exception ignored) {
+                // Fall back to request values only
+            }
+        }
+        if (sanitizedValues != null) {
+            merged.putAll(sanitizedValues);
+        }
+        return merged;
     }
 
     private String buildSummary(String actionName, Map<String, Object> values) {

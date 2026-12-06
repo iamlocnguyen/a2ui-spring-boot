@@ -198,7 +198,12 @@ final class SlotHydrator {
             int idx = tblSlotIndexByQuery.merge(qKey, 1, Integer::sum);
             String nodeId = idx == 1 ? "sql_tbl_" + qKey : "sql_tbl_" + qKey + "_" + idx;
             BoundedTablePayload bounded = assembler.buildBoundedTable(results.get(qKey), perTableBudget);
-            return assembler.toCompactTableNode(bounded, nodeId);
+            ObjectNode hydratedTbl = assembler.toCompactTableNode(bounded, nodeId);
+            String ly = node.path("ly").asString(node.path("layout").asString(""));
+            if ("c".equals(ly) || "cards".equals(ly)) {
+                hydratedTbl.put("ly", "c");
+            }
+            return hydratedTbl;
         }
 
         if ("val".equals(type)) {

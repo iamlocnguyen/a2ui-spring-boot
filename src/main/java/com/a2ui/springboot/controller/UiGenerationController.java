@@ -11,7 +11,9 @@ import com.a2ui.springboot.dto.UiPatchEnvelopeResponse;
 import com.a2ui.springboot.dto.UiSurfaceSnapshotResponse;
 import com.a2ui.springboot.entity.A2uiLogOperation;
 import com.a2ui.springboot.service.A2uiLogService;
+import com.a2ui.springboot.service.InvalidSqlQueryException;
 import com.a2ui.springboot.service.InvalidUiActionException;
+import com.a2ui.springboot.service.SqlTimeoutException;
 import com.a2ui.springboot.service.InvalidUiPatchException;
 import com.a2ui.springboot.service.LlmException;
 import com.a2ui.springboot.service.LocalRateLimitException;
@@ -199,6 +201,18 @@ public class UiGenerationController extends ChatApiController {
     ResponseEntity<UiErrorResponse> handleInvalidUiAction(InvalidUiActionException ex) {
         return ResponseEntity.badRequest()
                 .body(new UiErrorResponse("INVALID_UI_REQUEST", ex.getMessage()));
+    }
+
+    @ExceptionHandler(InvalidSqlQueryException.class)
+    ResponseEntity<UiErrorResponse> handleInvalidSqlQuery(InvalidSqlQueryException ex) {
+        return ResponseEntity.badRequest()
+                .body(new UiErrorResponse("INVALID_SQL_QUERY", ex.getMessage()));
+    }
+
+    @ExceptionHandler(SqlTimeoutException.class)
+    ResponseEntity<UiErrorResponse> handleSqlTimeout(SqlTimeoutException ex) {
+        return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT)
+                .body(new UiErrorResponse("SQL_TIMEOUT", ex.getMessage()));
     }
 
     @ExceptionHandler(InvalidUiPatchException.class)

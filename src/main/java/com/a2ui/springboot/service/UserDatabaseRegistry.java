@@ -53,8 +53,22 @@ public class UserDatabaseRegistry implements DisposableBean {
             String tableName,
             boolean available,
             JdbcTemplate jdbcTemplate,
-            TransactionTemplate readOnlyTx
+            TransactionTemplate readOnlyTx,
+            JdbcTemplate writeJdbcTemplate,
+            TransactionTemplate readWriteTx
     ) {
+        public UserDatabase(
+                String key,
+                String label,
+                String description,
+                String tableName,
+                boolean available,
+                JdbcTemplate jdbcTemplate,
+                TransactionTemplate readOnlyTx
+        ) {
+            this(key, label, description, tableName, available, jdbcTemplate, readOnlyTx, jdbcTemplate, null);
+        }
+
         public DatabaseInfoResponse toInfo() {
             return new DatabaseInfoResponse(key, label, description, tableName, available);
         }
@@ -82,6 +96,11 @@ public class UserDatabaseRegistry implements DisposableBean {
         primaryReadOnlyTx.setReadOnly(true);
         primaryReadOnlyTx.setTimeout(5);
 
+        TransactionTemplate primaryReadWriteTx = new TransactionTemplate(primaryTxManager);
+        primaryReadWriteTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        primaryReadWriteTx.setReadOnly(false);
+        primaryReadWriteTx.setTimeout(5);
+
         map.put(DEFAULT_KEY, new UserDatabase(
                 DEFAULT_KEY,
                 "Default (System Dev)",
@@ -89,7 +108,9 @@ public class UserDatabaseRegistry implements DisposableBean {
                 "",
                 true,
                 primaryJdbcTemplate,
-                primaryReadOnlyTx
+                primaryReadOnlyTx,
+                primaryJdbcTemplate,
+                primaryReadWriteTx
         ));
 
         if (entries != null) {
@@ -104,20 +125,31 @@ public class UserDatabaseRegistry implements DisposableBean {
                 if (spec.password() == null || spec.password().isBlank()
                         || spec.url() == null || !SAFE_PG_URL_RE.matcher(spec.url().strip()).matches()
                         || spec.username() == null || spec.username().isBlank()) {
-                    map.put(spec.key(), new UserDatabase(spec.key(), label, desc, tableName, false, null, null));
+                    map.put(spec.key(), new UserDatabase(spec.key(), label, desc, tableName, false, null, null, null, null));
                     continue;
                 }
 
-                HikariDataSource ds = buildBoundedReadOnlyPool(spec);
-                pools.add(ds);
-                JdbcTemplate jdbc = new JdbcTemplate(ds);
-                DataSourceTransactionManager txMgr = new DataSourceTransactionManager(ds);
-                TransactionTemplate readOnlyTx = new TransactionTemplate(txMgr);
+                HikariDataSource roDs = buildBoundedPool(spec, true);
+                HikariDataSource rwDs = buildBoundedPool(spec, false);
+                pools.add(roDs);
+                pools.add(rwDs);
+
+                JdbcTemplate roJdbc = new JdbcTemplate(roDs);
+                DataSourceTransactionManager roTxMgr = new DataSourceTransactionManager(roDs);
+                TransactionTemplate readOnlyTx = new TransactionTemplate(roTxMgr);
                 readOnlyTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
                 readOnlyTx.setReadOnly(true);
                 readOnlyTx.setTimeout(5);
 
-                map.put(spec.key(), new UserDatabase(spec.key(), label, desc, tableName, true, jdbc, readOnlyTx));
+                JdbcTemplate rwJdbc = new JdbcTemplate(rwDs);
+                DataSourceTransactionManager rwTxMgr = new DataSourceTransactionManager(rwDs);
+                TransactionTemplate readWriteTx = new TransactionTemplate(rwTxMgr);
+                readWriteTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                readWriteTx.setReadOnly(false);
+                readWriteTx.setTimeout(5);
+
+                map.put(spec.key(), new UserDatabase(
+                        spec.key(), label, desc, tableName, true, roJdbc, readOnlyTx, rwJdbc, readWriteTx));
             }
         }
 
@@ -128,24 +160,26 @@ public class UserDatabaseRegistry implements DisposableBean {
         this.ownedPools = List.copyOf(pools);
     }
 
-    private static HikariDataSource buildBoundedReadOnlyPool(EntrySpec spec) {
+    private static HikariDataSource buildBoundedPool(EntrySpec spec, boolean readOnly) {
         HikariConfig hc = new HikariConfig();
-        hc.setPoolName("a2ui-user-" + spec.key());
+        hc.setPoolName((readOnly ? "a2ui-user-" : "a2ui-user-rw-") + spec.key());
         hc.setJdbcUrl(spec.url().strip());
         hc.setUsername(spec.username().strip());
         hc.setPassword(spec.password());
         hc.setDriverClassName("org.postgresql.Driver");
-        hc.setMaximumPoolSize(3);
+        hc.setMaximumPoolSize(readOnly ? 3 : 2);
         hc.setMinimumIdle(0);
         hc.setConnectionTimeout(2_000);
         hc.setValidationTimeout(1_500);
         hc.setIdleTimeout(60_000);
         hc.setMaxLifetime(600_000);
-        hc.setReadOnly(true);
+        hc.setReadOnly(readOnly);
         hc.setInitializationFailTimeout(-1);
-        hc.addDataSourceProperty("ApplicationName", "a2ui-" + spec.key());
-        hc.addDataSourceProperty("options",
-                "-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=1000 -c idle_in_transaction_session_timeout=5000");
+        hc.addDataSourceProperty("ApplicationName", (readOnly ? "a2ui-" : "a2ui-rw-") + spec.key());
+        String options = readOnly
+                ? "-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=1000 -c idle_in_transaction_session_timeout=5000"
+                : "-c statement_timeout=3000 -c lock_timeout=1000 -c idle_in_transaction_session_timeout=5000";
+        hc.addDataSourceProperty("options", options);
         return new HikariDataSource(hc);
     }
 

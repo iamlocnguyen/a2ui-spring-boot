@@ -32,7 +32,11 @@ public record SchemaSnapshot(
             String name,
             String compactType,
             boolean nullable,
-            String fkTarget
+            String fkTarget,
+            boolean hasDefault
     ) {
+        public ColumnInfo(String name, String compactType, boolean nullable, String fkTarget) {
+            this(name, compactType, nullable, fkTarget, false);
+        }
     }
 }

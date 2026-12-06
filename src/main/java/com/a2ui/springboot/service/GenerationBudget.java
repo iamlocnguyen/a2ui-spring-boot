@@ -47,9 +47,7 @@ final class GenerationBudget {
     }
 
     void beforeFetch() {
-        if (++fetchRounds > MAX_FETCH_ROUNDS) {
-            throw new LlmException(ErrorCode.INVALID_OUTPUT, "Exceeded max data-fetch rounds");
-        }
+        fetchRounds++;
     }
 
     boolean tryConsumeRepair() {
