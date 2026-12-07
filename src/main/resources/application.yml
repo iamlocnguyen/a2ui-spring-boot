@@ -36,44 +36,15 @@ server:
     include-stacktrace: never
     include-exception: false
 
-springdoc:
-  api-docs:
-    path: /v3/api-docs
-  swagger-ui:
-    path: /swagger-ui.html
-    operationsSorter: method
-
 a2ui:
   llm:
     base-url: ${A2UI_LLM_BASE_URL:}
     api-key: ${A2UI_LLM_API_KEY:}
     model: ${A2UI_LLM_MODEL:}
-    timeout-seconds: ${A2UI_LLM_TIMEOUT_SECONDS:45}
-    max-tokens: ${A2UI_LLM_MAX_TOKENS:1500}
-    prompt-mode: ${A2UI_LLM_PROMPT_MODE:COMPACT}
-    tuned-model-ack: ${A2UI_LLM_TUNED_MODEL_ACK:false}
-    fallback-enabled: ${A2UI_LLM_FALLBACK_ENABLED:true}
-  databases:
-    default-key: dev
-    entries:
-      - key: retail
-        label: "User 1 · Retail"
-        description: "retail_orders (orders, customers, products, revenue)"
-        table-name: retail_orders
-        url: jdbc:postgresql://127.0.0.1:54329/a2ui_user_retail
-        username: a2ui_user_retail
-        password: ${A2UI_DB_RETAIL_PASSWORD:}
-      - key: hr
-        label: "User 2 · HR"
-        description: "employee_records (staff, salaries, performance, leave)"
-        table-name: employee_records
-        url: jdbc:postgresql://127.0.0.1:54329/a2ui_user_hr
-        username: a2ui_user_hr
-        password: ${A2UI_DB_HR_PASSWORD:}
-      - key: clinic
-        label: "User 3 · Clinic"
-        description: "clinic_visits (patients, doctors, diagnoses, fees)"
-        table-name: clinic_visits
-        url: jdbc:postgresql://127.0.0.1:54329/a2ui_user_clinic
-        username: a2ui_user_clinic
-        password: ${A2UI_DB_CLINIC_PASSWORD:}
+    connect-timeout: 3s
+    read-timeout: 30s
+    history-limit: 20
+    max-context-chars: 12000
+    max-response-chars: 8000
+    max-tokens: 1024
+    system-prompt: "Bạn là trợ lý AI hữu ích. Trả lời rõ ràng, ngắn gọn, đúng trọng tâm và cùng ngôn ngữ với người dùng."
