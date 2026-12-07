@@ -27,6 +27,13 @@ spring:
       pageable:
         default-page-size: 20
         max-page-size: 50
+  ai:
+    google:
+      genai:
+        api-key: ${A2UI_LLM_API_KEY:}
+        chat:
+          model: ${A2UI_LLM_MODEL:}
+          max-output-tokens: 1024
 
 server:
   port: ${SERVER_PORT:8080}
@@ -38,13 +45,13 @@ server:
 
 a2ui:
   llm:
-    base-url: ${A2UI_LLM_BASE_URL:}
-    api-key: ${A2UI_LLM_API_KEY:}
-    model: ${A2UI_LLM_MODEL:}
-    connect-timeout: 3s
-    read-timeout: 30s
     history-limit: 20
     max-context-chars: 12000
     max-response-chars: 8000
-    max-tokens: 1024
     system-prompt: "Bạn là trợ lý AI hữu ích. Trả lời rõ ràng, ngắn gọn, đúng trọng tâm và cùng ngôn ngữ với người dùng."
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n"
+  level:
+    com.a2ui.springboot: INFO

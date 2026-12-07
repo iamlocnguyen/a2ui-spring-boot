@@ -20,11 +20,13 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class ChatService {
@@ -45,15 +47,18 @@ public class ChatService {
         String title = normalizeTitle(rawTitle);
         ChatSession saved = sessionRepository.save(
                 new ChatSession(UUID.randomUUID(), title, Instant.now()));
+        log.info("Created chat session id={} titleLength={}", saved.getId(), saved.getTitle().length());
         return toSessionResponse(saved);
     }
 
     @Transactional(readOnly = true)
     public List<SessionResponse> listSessions() {
-        return sessionRepository.findAllByOrderByCreatedAtDesc()
+        List<SessionResponse> sessions = sessionRepository.findAllByOrderByCreatedAtDesc()
                 .stream()
                 .map(ChatService::toSessionResponse)
                 .toList();
+        log.info("Listed chat sessions count={}", sessions.size());
+        return sessions;
     }
 
     @Transactional
@@ -61,15 +66,18 @@ public class ChatService {
         requireSession(sessionId);
         messageRepository.deleteBySessionId(sessionId);
         sessionRepository.deleteById(sessionId);
+        log.info("Deleted chat session id={}", sessionId);
     }
 
     @Transactional(readOnly = true)
     public List<MessageResponse> listMessages(UUID sessionId) {
         requireSession(sessionId);
-        return messageRepository.findBySessionIdOrderByCreatedAtAscIdAsc(sessionId)
+        List<MessageResponse> messages = messageRepository.findBySessionIdOrderByCreatedAtAscIdAsc(sessionId)
                 .stream()
                 .map(ChatService::toMessageResponse)
                 .toList();
+        log.info("Listed messages sessionId={} count={}", sessionId, messages.size());
+        return messages;
     }
 
     public SendMessageResponse sendMessage(UUID sessionId, String rawContent) {
@@ -83,6 +91,8 @@ public class ChatService {
             throw new AppException(ErrorCode.SESSION_BUSY);
         }
 
+        long startNanos = System.nanoTime();
+        log.info("Sending message sessionId={} contentLength={}", sessionId, content.length());
         try {
             // Phase 1 (short transaction): verify session, save user message, read recent history
             Phase1Result phase1 = transactionTemplate.execute(status -> {
@@ -117,6 +127,9 @@ public class ChatService {
                 throw new AppException(ErrorCode.INTERNAL_ERROR);
             }
 
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000;
+            log.info("Completed message exchange sessionId={} userMsgId={} aiMsgId={} replyLength={} elapsedMs={}",
+                    sessionId, phase1.userMessage().getId(), aiMessage.getId(), aiReply.length(), elapsedMs);
             return new SendMessageResponse(
                     toMessageResponse(phase1.userMessage()),
                     toMessageResponse(aiMessage));

@@ -2,6 +2,9 @@ package com.a2ui.springboot.entity;
 
 import com.fasterxml.jackson.annotation.JsonValue;
 
+/**
+ * Identifies the author of a persisted chat message ({@code "user"} or {@code "ai"}).
+ */
 public enum MessageRole {
 
     USER("user"),
@@ -13,15 +16,23 @@ public enum MessageRole {
         this.value = value;
     }
 
+    /**
+     * Returns the serialized lowercase string stored in PostgreSQL and exposed in REST JSON.
+     *
+     * @return {@code "user"} or {@code "ai"}
+     */
     @JsonValue
     public String value() {
         return value;
     }
 
-    public String toOpenAiRole() {
-        return this == AI ? "assistant" : "user";
-    }
-
+    /**
+     * Converts a persisted role string back to {@link MessageRole}.
+     *
+     * @param raw database column value (nullable)
+     * @return matching {@link MessageRole}, or {@code null} if {@code raw} is {@code null}
+     * @throws IllegalStateException if {@code raw} is not a recognized role
+     */
     public static MessageRole fromValue(String raw) {
         if (raw == null) {
             return null;
