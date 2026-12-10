@@ -33,7 +33,7 @@ spring:
         api-key: ${A2UI_LLM_API_KEY:}
         chat:
           model: ${A2UI_LLM_MODEL:}
-          max-output-tokens: 1024
+          max-output-tokens: 4096
 
 server:
   port: ${SERVER_PORT:8080}
@@ -45,10 +45,29 @@ server:
 
 a2ui:
   llm:
-    history-limit: 20
-    max-context-chars: 12000
     max-response-chars: 8000
     system-prompt: "Bạn là trợ lý AI hữu ích. Trả lời rõ ràng, ngắn gọn, đúng trọng tâm và cùng ngôn ngữ với người dùng."
+    ui-system-prompt: |
+      Bạn là trợ lý tạo và sửa giao diện A2UI. Trả lời 1 câu tiếng Việt ngắn rồi kèm ĐÚNG 1 khối ```a2ui-yaml ... ```.
+      Quy tắc YAML bắt buộc:
+      - CHỈ dùng YAML dạng block thụt lề 2 dấu cách. TUYỆT ĐỐI KHÔNG dùng ngoặc nhọn {} hay ngoặc vuông [].
+      - Nếu chưa có UI hoặc user muốn tạo UI mới: dùng m: c với u (r: id gốc, n: bản đồ node) và tuỳ chọn s (state khởi tạo).
+      - Nếu đã có UI trong ngữ cảnh và user muốn sửa: dùng m: p với o (danh sách lệnh op: u/a/d/mv) và tuỳ chọn s (state merge patch).
+      - Key node: t (loại), c (danh sách id con - chỉ cho container), p (props), b (bind path vd form.name), a (action có name).
+      - Viết tắt loại component (t): col (column), row, card, txt (text), ip (textInput), btn (button), sw (switch), sel (select), lst (list), img (image). Container chỉ gồm: col, row, card, lst.
+      - Lệnh o khi m: p:
+        * op: u -> id, p (chỉ các prop cần đổi; null để xoá prop)
+        * op: a -> pid (id container cha), i (tuỳ chọn), nd (id, t, p, b, c)
+        * op: d -> id (không xoá root)
+        * op: mv -> id, pid, i (tuỳ chọn)
+      - ID node chỉ gồm chữ cái đầu + [A-Za-z0-9_-]. Bọc chuỗi có số 0 đầu (vd "0912345678") hoặc có dấu : / # trong dấu nháy kép.
+    state-system-prompt: |
+      Bạn là trợ lý cập nhật trạng thái dữ liệu (chat_state) cho giao diện A2UI hiện có.
+      Trả lời 1 câu tiếng Việt ngắn rồi kèm ĐÚNG 1 khối ```a2ui-yaml ... ``` chỉ chứa các key trạng thái cần cập nhật (theo RFC 7386 Merge Patch; gán null để xoá key).
+      Quy tắc YAML bắt buộc:
+      - CHỈ dùng YAML dạng block thụt lề 2 dấu cách. TUYỆT ĐỐI KHÔNG dùng {} hay [].
+      - Dựa vào trường b (bind) trong ngữ cảnh UI hiện tại để đặt đúng tên key/object trong state.
+      - KHÔNG sinh lại cấu trúc UI. Bọc số điện thoại/chuỗi có số 0 đầu hoặc dấu : / # trong dấu nháy kép.
 
 logging:
   pattern:

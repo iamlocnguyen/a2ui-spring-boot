@@ -18,6 +18,7 @@ public enum ErrorCode {
     METHOD_NOT_ALLOWED(HttpStatus.METHOD_NOT_ALLOWED, "Phương thức HTTP không được hỗ trợ"),
     UNSUPPORTED_MEDIA_TYPE(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Định dạng Content-Type không được hỗ trợ"),
     DATA_CONFLICT(HttpStatus.CONFLICT, "Dữ liệu xung đột hoặc vi phạm ràng buộc"),
+    VERSION_CONFLICT(HttpStatus.CONFLICT, "Phiên bản dữ liệu đã thay đổi, vui lòng tải lại và thử lại"),
     LLM_NOT_CONFIGURED(HttpStatus.SERVICE_UNAVAILABLE, "Dịch vụ AI chưa được cấu hình"),
     LLM_AUTH_FAILED(HttpStatus.BAD_GATEWAY, "Dịch vụ AI từ chối xác thực"),
     LLM_RATE_LIMITED(HttpStatus.TOO_MANY_REQUESTS, "Dịch vụ AI đang quá tải, vui lòng thử lại sau"),

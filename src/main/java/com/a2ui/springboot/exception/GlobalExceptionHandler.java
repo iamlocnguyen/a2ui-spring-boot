@@ -5,6 +5,7 @@ import jakarta.validation.ConstraintViolationException;
 import java.util.List;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
@@ -118,6 +119,14 @@ public class GlobalExceptionHandler {
             HttpServletRequest request) {
         log.warn("No resource found on {} {}", request.getMethod(), request.getRequestURI());
         return buildResponse(ErrorCode.RESOURCE_NOT_FOUND, null, request, null);
+    }
+
+    @ExceptionHandler(ObjectOptimisticLockingFailureException.class)
+    public ResponseEntity<ApiErrorResponse> handleOptimisticLock(
+            ObjectOptimisticLockingFailureException ex,
+            HttpServletRequest request) {
+        log.warn("Optimistic lock conflict on {} {}", request.getMethod(), request.getRequestURI());
+        return buildResponse(ErrorCode.VERSION_CONFLICT, null, request, null);
     }
 
     @ExceptionHandler(DataIntegrityViolationException.class)

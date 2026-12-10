@@ -4,5 +4,21 @@ import com.a2ui.springboot.entity.MessageRole;
 import java.time.Instant;
 import java.util.UUID;
 
-public record MessageResponse(UUID id, UUID sessionId, MessageRole role, String content, Instant createdAt) {
+/**
+ * REST response payload for a chat message.
+ *
+ * @param id message identifier
+ * @param sessionId owning session identifier
+ * @param role sender role ({@code user} or {@code ai})
+ * @param content text body of the message
+ * @param createdAt creation timestamp
+ * @param hasUi whether a {@code chat_ui} record is attached to this message
+ */
+public record MessageResponse(
+        UUID id,
+        UUID sessionId,
+        MessageRole role,
+        String content,
+        Instant createdAt,
+        boolean hasUi) {
 }
