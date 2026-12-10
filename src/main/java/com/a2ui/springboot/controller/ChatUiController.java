@@ -1,7 +1,5 @@
 package com.a2ui.springboot.controller;
 
-import com.a2ui.springboot.dto.PatchStateRequest;
-import com.a2ui.springboot.dto.PatchUiRequest;
 import com.a2ui.springboot.dto.ReplaceStateRequest;
 import com.a2ui.springboot.dto.ReplaceUiRequest;
 import com.a2ui.springboot.dto.StateResponse;
@@ -12,7 +10,6 @@ import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -61,22 +58,6 @@ public class ChatUiController {
     }
 
     /**
-     * Applies atomic targetId-based patch operations to an existing UI structure.
-     *
-     * @param sessionId owning session identifier
-     * @param messageId target AI message identifier
-     * @param request patch operations and expected {@code baseVersion}
-     * @return {@code 200 OK} with {@link UiResponse}
-     */
-    @PatchMapping("/ui")
-    public ResponseEntity<UiResponse> patchUi(
-            @PathVariable UUID sessionId,
-            @PathVariable UUID messageId,
-            @Valid @RequestBody PatchUiRequest request) {
-        return ResponseEntity.ok(chatUiService.patchUi(sessionId, messageId, request));
-    }
-
-    /**
      * Fetches the dynamic state paired with a message's UI.
      *
      * @param sessionId owning session identifier
@@ -104,21 +85,5 @@ public class ChatUiController {
             @PathVariable UUID messageId,
             @Valid @RequestBody ReplaceStateRequest request) {
         return ResponseEntity.ok(chatUiService.replaceState(sessionId, messageId, request));
-    }
-
-    /**
-     * Applies an RFC 7386 JSON Merge Patch to dynamic state without modifying {@code chat_ui}.
-     *
-     * @param sessionId owning session identifier
-     * @param messageId target AI message identifier
-     * @param request merge patch object and expected {@code baseVersion}
-     * @return {@code 200 OK} with {@link StateResponse}
-     */
-    @PatchMapping("/state")
-    public ResponseEntity<StateResponse> patchState(
-            @PathVariable UUID sessionId,
-            @PathVariable UUID messageId,
-            @Valid @RequestBody PatchStateRequest request) {
-        return ResponseEntity.ok(chatUiService.patchState(sessionId, messageId, request));
     }
 }

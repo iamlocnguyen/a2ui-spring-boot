@@ -1,7 +1,5 @@
 package com.a2ui.springboot.service;
 
-import com.a2ui.springboot.dto.PatchStateRequest;
-import com.a2ui.springboot.dto.PatchUiRequest;
 import com.a2ui.springboot.dto.ReplaceStateRequest;
 import com.a2ui.springboot.dto.ReplaceUiRequest;
 import com.a2ui.springboot.dto.StateResponse;
@@ -51,7 +49,6 @@ public class ChatUiService {
     private final ChatUiRepository chatUiRepository;
     private final ChatStateRepository chatStateRepository;
     private final UiValidator uiValidator;
-    private final UiPatcher uiPatcher;
     private final JsonMapper jsonMapper;
     private final TransactionTemplate transactionTemplate;
 
@@ -101,7 +98,7 @@ public class ChatUiService {
                     throw new AppException(ErrorCode.VERSION_CONFLICT);
                 }
                 ChatUi createdUi = chatUiRepository.saveAndFlush(new ChatUi(messageId, serialized, now));
-                // Pair 1-to-1 chat_state immediately so GET/PATCH /state works right away.
+                // Pair 1-to-1 chat_state immediately so GET/PUT /state works right away.
                 chatStateRepository.saveAndFlush(new ChatState(messageId, EMPTY_STATE_JSON, now));
                 log.info("Created chat_ui + empty chat_state sessionId={} messageId={} uiBytes={}",
                         sessionId, messageId, serialized.length());
@@ -117,36 +114,6 @@ public class ChatUiService {
             log.info("Replaced chat_ui sessionId={} messageId={} version={} uiBytes={}",
                     sessionId, messageId, saved.getVersion(), serialized.length());
             return toUiResponse(saved, request.ui());
-        });
-    }
-
-    /**
-     * Applies atomic targetId-based patch operations to an existing {@code chat_ui} record.
-     *
-     * @param sessionId owning session identifier
-     * @param messageId target AI message identifier
-     * @param request patch request with {@code baseVersion} and {@code ops}
-     * @return patched UI payload and incremented version
-     * @throws ResourceNotFoundException if the session, message, or UI record does not exist
-     * @throws InvalidInputException if any patch operation or the resulting UI tree is invalid
-     * @throws AppException with {@link ErrorCode#VERSION_CONFLICT} on version mismatch
-     */
-    public UiResponse patchUi(UUID sessionId, UUID messageId, PatchUiRequest request) {
-        return executeInTxWithVersionGuard(() -> {
-            requireOwnedAiMessage(sessionId, messageId);
-            ChatUi existing = chatUiRepository.findById(messageId)
-                    .orElseThrow(ResourceNotFoundException::chatUi);
-            verifyVersion(request.baseVersion(), existing.getVersion());
-
-            JsonNode currentUi = parseStoredJson(existing.getUiJson());
-            JsonNode patchedUi = uiPatcher.applyUiOps(currentUi, request.ops());
-            String serialized = serializeJson(patchedUi);
-
-            existing.replaceUi(serialized, Instant.now());
-            ChatUi saved = chatUiRepository.saveAndFlush(existing);
-            log.info("Patched chat_ui sessionId={} messageId={} ops={} version={}",
-                    sessionId, messageId, request.ops().size(), saved.getVersion());
-            return toUiResponse(saved, patchedUi);
         });
     }
 
@@ -194,36 +161,6 @@ public class ChatUiService {
             log.info("Replaced chat_state sessionId={} messageId={} version={} stateBytes={}",
                     sessionId, messageId, saved.getVersion(), serialized.length());
             return toStateResponse(saved, request.state());
-        });
-    }
-
-    /**
-     * Applies an RFC 7386 JSON Merge Patch to {@code chat_state} without touching {@code chat_ui}.
-     *
-     * @param sessionId owning session identifier
-     * @param messageId target AI message identifier
-     * @param request merge-patch request with {@code baseVersion} and partial JSON object
-     * @return merged state object and incremented state version
-     * @throws ResourceNotFoundException if the session, message, or state record does not exist
-     * @throws InvalidInputException if the patch is not a valid JSON object or exceeds depth limits
-     * @throws AppException with {@link ErrorCode#VERSION_CONFLICT} on version mismatch
-     */
-    public StateResponse patchState(UUID sessionId, UUID messageId, PatchStateRequest request) {
-        return executeInTxWithVersionGuard(() -> {
-            requireOwnedAiMessage(sessionId, messageId);
-            ChatState existing = chatStateRepository.findById(messageId)
-                    .orElseThrow(ResourceNotFoundException::chatState);
-            verifyVersion(request.baseVersion(), existing.getVersion());
-
-            JsonNode currentState = parseStoredJson(existing.getStateJson());
-            JsonNode mergedState = uiPatcher.applyStateMergePatch(currentState, request.patch());
-            String serialized = serializeJson(mergedState);
-
-            existing.replaceState(serialized, Instant.now());
-            ChatState saved = chatStateRepository.saveAndFlush(existing);
-            log.info("Patched chat_state sessionId={} messageId={} version={} stateBytes={}",
-                    sessionId, messageId, saved.getVersion(), serialized.length());
-            return toStateResponse(saved, mergedState);
         });
     }
 

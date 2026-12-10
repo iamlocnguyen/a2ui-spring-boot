@@ -21,10 +21,10 @@ import com.a2ui.springboot.repository.ChatUiRepository;
 import com.a2ui.springboot.service.A2uiYamlCodec.CodecException;
 import com.a2ui.springboot.service.A2uiYamlCodec.DecodedUiBlock;
 import com.a2ui.springboot.service.A2uiYamlCodec.SplitReply;
-import com.a2ui.springboot.service.A2uiYamlCodec.UiMode;
 import com.a2ui.springboot.service.LlmClient.LlmReply;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -62,7 +62,6 @@ public class ChatService {
     private final LlmClient llmClient;
     private final A2uiYamlCodec yamlCodec;
     private final UiValidator uiValidator;
-    private final UiPatcher uiPatcher;
     private final JsonMapper jsonMapper;
     private final TransactionTemplate transactionTemplate;
 
@@ -134,8 +133,8 @@ public class ChatService {
     /**
      * Sends a user message and routes it to one of 3 branches:
      * <ul>
-     *   <li>{@code /edit-ui <request>}: generates or patches {@code chat_ui} (and paired {@code chat_state})</li>
-     *   <li>{@code /edit-state <request>}: patches {@code chat_state} of the latest UI in the session</li>
+     *   <li>{@code /edit-ui <request>}: generates or replaces full {@code chat_ui} (and paired {@code chat_state})</li>
+     *   <li>{@code /edit-state <request>}: replaces {@code chat_state} of the latest UI in the session</li>
      *   <li>Normal message: standard text-only LLM reply with zero YAML prompt overhead</li>
      * </ul>
      *
@@ -273,9 +272,9 @@ public class ChatService {
                 if (split.yamlContent() == null) {
                     throw new CodecException("Thiếu khối ```a2ui-yaml cho lệnh /edit-state");
                 }
-                ObjectNode statePatch = yamlCodec.decodeStatePatch(split.yamlContent());
-                uiPatcher.applyStateMergePatch(phase1.latestSnapshot().state(), statePatch);
-                return Phase2Result.forState(split.prose(), statePatch);
+                ObjectNode fullState = yamlCodec.decodeFullState(split.yamlContent());
+                uiValidator.validateStateObject(fullState);
+                return Phase2Result.forState(split.prose(), fullState);
             } catch (CodecException | InvalidInputException ex) {
                 log.warn("Invalid /edit-state YAML on attempt={} sessionId={}: {}",
                         attempt + 1, sessionId, ex.getMessage());
@@ -308,7 +307,7 @@ public class ChatService {
             Phase2Result phase2,
             ChatMessage aiMessage) {
         if (phase2.uiBlock() != null) {
-            // Re-read latest snapshot inside Phase 3 so any user PATCH /state during Phase 2 is preserved.
+            // Re-read latest snapshot inside Phase 3 so any user PUT /state during Phase 2 is preserved.
             UiSnapshot freshBase = loadLatestSnapshot(sessionId);
             UiDraft draft = materializeUiDraft(phase2.uiBlock(), freshBase);
 
@@ -325,21 +324,23 @@ public class ChatService {
                     new StateResponse(savedState.getMessageId(), savedState.getVersion(), draft.state(), savedState.getUpdatedAt()));
         }
 
-        if (phase2.statePatch() != null) {
+        if (phase2.fullState() != null) {
             UUID targetUiMsgId = phase1.latestSnapshot().messageId();
             ChatState latestState = chatStateRepository.findById(targetUiMsgId)
                     .orElseThrow(ResourceNotFoundException::chatState);
-            JsonNode currentState = parseJson(latestState.getStateJson());
-            JsonNode mergedState = uiPatcher.applyStateMergePatch(currentState, phase2.statePatch());
+            // Prevent Lost Update if REST PUT /state modified chat_state while Gemini was running in Phase 2.
+            if (!Objects.equals(latestState.getVersion(), phase1.latestSnapshot().stateVersion())) {
+                throw new AppException(ErrorCode.VERSION_CONFLICT);
+            }
 
-            latestState.replaceState(serializeJson(mergedState), Instant.now());
+            latestState.replaceState(serializeJson(phase2.fullState()), Instant.now());
             ChatState savedState = chatStateRepository.saveAndFlush(latestState);
 
             return new SendMessageResponse(
                     toMessageResponse(phase1.userMessage(), false),
                     toMessageResponse(aiMessage, false),
                     null,
-                    new StateResponse(savedState.getMessageId(), savedState.getVersion(), mergedState, savedState.getUpdatedAt()));
+                    new StateResponse(savedState.getMessageId(), savedState.getVersion(), phase2.fullState(), savedState.getUpdatedAt()));
         }
 
         return new SendMessageResponse(
@@ -350,25 +351,16 @@ public class ChatService {
     }
 
     private UiDraft materializeUiDraft(DecodedUiBlock block, UiSnapshot base) {
-        if (block.mode() == UiMode.PATCH && base == null) {
-            throw new CodecException("Phiên chưa có giao diện nào, hãy dùng m: c để tạo mới");
-        }
-        JsonNode finalUi = block.mode() == UiMode.CREATE
-                ? block.ui()
-                : uiPatcher.applyUiOps(base.ui(), block.ops());
-        uiValidator.validateUi(finalUi);
+        uiValidator.validateUi(block.ui());
 
         JsonNode finalState;
-        if (block.mode() == UiMode.CREATE) {
-            finalState = block.statePart() != null ? block.statePart() : jsonMapper.createObjectNode();
-            uiValidator.validateStateObject(finalState);
+        if (block.statePresent()) {
+            uiValidator.validateStateObject(block.state());
+            finalState = block.state();
         } else {
-            JsonNode baseState = base.state();
-            finalState = block.statePart() != null
-                    ? uiPatcher.applyStateMergePatch(baseState, block.statePart())
-                    : baseState;
+            finalState = base != null ? base.state() : jsonMapper.createObjectNode();
         }
-        return new UiDraft(finalUi, finalState);
+        return new UiDraft(block.ui(), finalState);
     }
 
     private UiSnapshot loadLatestSnapshot(UUID sessionId) {
@@ -380,7 +372,8 @@ public class ChatService {
         ChatState state = chatStateRepository.findById(ui.getMessageId()).orElse(null);
         JsonNode uiNode = parseJson(ui.getUiJson());
         JsonNode stateNode = state != null ? parseJson(state.getStateJson()) : jsonMapper.createObjectNode();
-        return new UiSnapshot(ui.getMessageId(), uiNode, stateNode);
+        Long stateVersion = state != null ? state.getVersion() : null;
+        return new UiSnapshot(ui.getMessageId(), uiNode, stateNode, stateVersion);
     }
 
     private static RouteCommand parseCommand(String content) {
@@ -492,7 +485,7 @@ public class ChatService {
     private record RouteCommand(ChatRoute route, String instruction) {
     }
 
-    private record UiSnapshot(UUID messageId, JsonNode ui, JsonNode state) {
+    private record UiSnapshot(UUID messageId, JsonNode ui, JsonNode state, Long stateVersion) {
     }
 
     private record UiDraft(JsonNode ui, JsonNode state) {
@@ -504,7 +497,7 @@ public class ChatService {
             UiSnapshot latestSnapshot) {
     }
 
-    private record Phase2Result(String prose, DecodedUiBlock uiBlock, ObjectNode statePatch) {
+    private record Phase2Result(String prose, DecodedUiBlock uiBlock, ObjectNode fullState) {
         private static Phase2Result textOnly(String prose) {
             return new Phase2Result(prose, null, null);
         }
@@ -513,8 +506,8 @@ public class ChatService {
             return new Phase2Result(prose, uiBlock, null);
         }
 
-        private static Phase2Result forState(String prose, ObjectNode statePatch) {
-            return new Phase2Result(prose, null, statePatch);
+        private static Phase2Result forState(String prose, ObjectNode fullState) {
+            return new Phase2Result(prose, null, fullState);
         }
     }
 }
