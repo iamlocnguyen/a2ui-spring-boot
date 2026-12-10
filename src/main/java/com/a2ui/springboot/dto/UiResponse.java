@@ -9,8 +9,14 @@ import tools.jackson.databind.JsonNode;
  *
  * @param messageId identifier of the owning AI message
  * @param version optimistic-lock version of the UI layout
- * @param ui validated flat adjacency-map UI JSON
+ * @param ui validated canonical flat adjacency-map UI JSON ({@code v}, {@code root}, {@code nodes})
+ * @param reactTree nested React Native-ready element tree projected from {@code ui}
  * @param updatedAt last modification timestamp
  */
-public record UiResponse(UUID messageId, long version, JsonNode ui, Instant updatedAt) {
+public record UiResponse(
+        UUID messageId,
+        long version,
+        JsonNode ui,
+        JsonNode reactTree,
+        Instant updatedAt) {
 }

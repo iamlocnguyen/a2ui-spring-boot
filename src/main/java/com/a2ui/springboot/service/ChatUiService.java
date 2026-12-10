@@ -49,6 +49,7 @@ public class ChatUiService {
     private final ChatUiRepository chatUiRepository;
     private final ChatStateRepository chatStateRepository;
     private final UiValidator uiValidator;
+    private final ReactUiConverter reactUiConverter;
     private final JsonMapper jsonMapper;
     private final TransactionTemplate transactionTemplate;
 
@@ -226,8 +227,13 @@ public class ChatUiService {
         }
     }
 
-    private static UiResponse toUiResponse(ChatUi ui, JsonNode parsedUi) {
-        return new UiResponse(ui.getMessageId(), ui.getVersion(), parsedUi, ui.getUpdatedAt());
+    private UiResponse toUiResponse(ChatUi ui, JsonNode parsedUi) {
+        return new UiResponse(
+                ui.getMessageId(),
+                ui.getVersion(),
+                parsedUi,
+                reactUiConverter.toReactTree(parsedUi),
+                ui.getUpdatedAt());
     }
 
     private static StateResponse toStateResponse(ChatState state, JsonNode parsedState) {

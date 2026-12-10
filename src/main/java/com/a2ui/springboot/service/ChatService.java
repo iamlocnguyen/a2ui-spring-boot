@@ -62,6 +62,7 @@ public class ChatService {
     private final LlmClient llmClient;
     private final A2uiYamlCodec yamlCodec;
     private final UiValidator uiValidator;
+    private final ReactUiConverter reactUiConverter;
     private final JsonMapper jsonMapper;
     private final TransactionTemplate transactionTemplate;
 
@@ -320,7 +321,12 @@ public class ChatService {
             return new SendMessageResponse(
                     toMessageResponse(phase1.userMessage(), false),
                     toMessageResponse(aiMessage, true),
-                    new UiResponse(savedUi.getMessageId(), savedUi.getVersion(), draft.ui(), savedUi.getUpdatedAt()),
+                    new UiResponse(
+                            savedUi.getMessageId(),
+                            savedUi.getVersion(),
+                            draft.ui(),
+                            reactUiConverter.toReactTree(draft.ui()),
+                            savedUi.getUpdatedAt()),
                     new StateResponse(savedState.getMessageId(), savedState.getVersion(), draft.state(), savedState.getUpdatedAt()));
         }
 
