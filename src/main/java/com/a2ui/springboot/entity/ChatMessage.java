@@ -1,8 +1,9 @@
 package com.a2ui.springboot.entity;
 
 import jakarta.persistence.Column;
-import jakarta.persistence.Convert;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
 import jakarta.persistence.Index;
 import jakarta.persistence.Table;
@@ -28,7 +29,7 @@ public class ChatMessage {
     @Column(name = "session_id", nullable = false, updatable = false)
     private UUID sessionId;
 
-    @Convert(converter = MessageRoleConverter.class)
+    @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
     private MessageRole role;
 

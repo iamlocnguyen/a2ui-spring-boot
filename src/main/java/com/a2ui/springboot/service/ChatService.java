@@ -4,11 +4,8 @@ import com.a2ui.springboot.dto.MessageResponse;
 import com.a2ui.springboot.dto.SendMessageResponse;
 import com.a2ui.springboot.dto.SessionResponse;
 import com.a2ui.springboot.dto.StateResponse;
-import com.a2ui.springboot.dto.UiResponse;
 import com.a2ui.springboot.entity.ChatMessage;
 import com.a2ui.springboot.entity.ChatSession;
-import com.a2ui.springboot.entity.ChatState;
-import com.a2ui.springboot.entity.ChatUi;
 import com.a2ui.springboot.entity.MessageRole;
 import com.a2ui.springboot.exception.AppException;
 import com.a2ui.springboot.exception.ErrorCode;
@@ -16,33 +13,28 @@ import com.a2ui.springboot.exception.InvalidInputException;
 import com.a2ui.springboot.exception.ResourceNotFoundException;
 import com.a2ui.springboot.repository.ChatMessageRepository;
 import com.a2ui.springboot.repository.ChatSessionRepository;
-import com.a2ui.springboot.repository.ChatStateRepository;
 import com.a2ui.springboot.repository.ChatUiRepository;
-import com.a2ui.springboot.service.A2uiYamlCodec.CodecException;
 import com.a2ui.springboot.service.A2uiYamlCodec.DecodedUiBlock;
-import com.a2ui.springboot.service.A2uiYamlCodec.SplitReply;
-import com.a2ui.springboot.service.LlmClient.LlmReply;
+import com.a2ui.springboot.service.ChatStateService.StateTurnOutcome;
+import com.a2ui.springboot.service.ChatUiService.UiPersistResult;
+import com.a2ui.springboot.service.ChatUiService.UiSnapshot;
+import com.a2ui.springboot.service.ChatUiService.UiTurnOutcome;
 import java.time.Instant;
 import java.util.List;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
-import tools.jackson.core.JacksonException;
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
 /**
- * Coordinates session CRUD, chat history, and 3-branch message routing ({@code NORMAL},
- * {@code /edit-ui}, {@code /edit-state}) using a 3-phase {@link TransactionTemplate} flow so
- * database connections are never held while waiting on Google Gemini.
+ * Orchestrates session CRUD, chat history listing, normal chat turns, and the 3-phase
+ * {@link TransactionTemplate} message exchange flow, delegating UI and State flows to
+ * {@link ChatUiService} and {@link ChatStateService}.
  */
 @Slf4j
 @Service
@@ -58,12 +50,9 @@ public class ChatService {
     private final ChatSessionRepository sessionRepository;
     private final ChatMessageRepository messageRepository;
     private final ChatUiRepository chatUiRepository;
-    private final ChatStateRepository chatStateRepository;
     private final LlmClient llmClient;
-    private final A2uiYamlCodec yamlCodec;
-    private final UiValidator uiValidator;
-    private final ReactUiConverter reactUiConverter;
-    private final JsonMapper jsonMapper;
+    private final ChatUiService chatUiService;
+    private final ChatStateService chatStateService;
     private final TransactionTemplate transactionTemplate;
 
     private final Set<UUID> activeSessions = ConcurrentHashMap.newKeySet();
@@ -132,11 +121,11 @@ public class ChatService {
     }
 
     /**
-     * Sends a user message and routes it to one of 3 branches:
+     * Sends a user message and routes it across the 3 flows:
      * <ul>
-     *   <li>{@code /edit-ui <request>}: generates or replaces full {@code chat_ui} (and paired {@code chat_state})</li>
-     *   <li>{@code /edit-state <request>}: replaces {@code chat_state} of the latest UI in the session</li>
-     *   <li>Normal message: standard text-only LLM reply with zero YAML prompt overhead</li>
+     *   <li>Normal message → handled directly via {@link LlmClient#complete}</li>
+     *   <li>{@code /edit-ui <request>} → {@link ChatUiService}</li>
+     *   <li>{@code /edit-state <request>} → {@link ChatStateService}</li>
      * </ul>
      *
      * @param sessionId owning session identifier
@@ -164,7 +153,7 @@ public class ChatService {
                 requireSession(sessionId);
                 UiSnapshot latestSnapshot = command.route() == ChatRoute.NORMAL
                         ? null
-                        : loadLatestSnapshot(sessionId);
+                        : chatUiService.loadLatestSnapshot(sessionId);
                 if (command.route() == ChatRoute.EDIT_STATE && latestSnapshot == null) {
                     throw new InvalidInputException(
                             "Phiên chat chưa có giao diện nào để chỉnh sửa trạng thái, hãy dùng /edit-ui trước");
@@ -180,14 +169,10 @@ public class ChatService {
                 throw new AppException(ErrorCode.INTERNAL_ERROR);
             }
 
-            // Phase 2 (outside transaction): call Gemini + decode/dry-run validate YAML (with max 1 retry)
-            Phase2Result phase2 = switch (command.route()) {
-                case NORMAL -> executeNormalBranch(sessionId, phase1.chronologicalHistory());
-                case EDIT_UI -> executeEditUiBranch(sessionId, phase1);
-                case EDIT_STATE -> executeEditStateBranch(sessionId, phase1);
-            };
+            // Phase 2 (outside transaction): delegate to the branch-specific turn service
+            Phase2Result phase2 = executePhase2(sessionId, command.route(), phase1);
 
-            // Phase 3 (short transaction): lock session FOR SHARE, save AI message + chat_ui/chat_state atomically
+            // Phase 3 (short transaction): lock session FOR SHARE, save AI message + branch artifacts atomically
             SendMessageResponse response = transactionTemplate.execute(status -> {
                 if (sessionRepository.findByIdForShare(sessionId).isEmpty()) {
                     throw ResourceNotFoundException.chatSession();
@@ -213,93 +198,25 @@ public class ChatService {
         }
     }
 
-    private Phase2Result executeNormalBranch(UUID sessionId, List<ChatMessage> history) {
-        String reply = llmClient.complete(sessionId, history);
-        return Phase2Result.textOnly(reply);
-    }
-
-    private Phase2Result executeEditUiBranch(UUID sessionId, Phase1Result phase1) {
-        String snapshotYaml = phase1.latestSnapshot() == null
-                ? null
-                : yamlCodec.encodeSnapshot(phase1.latestSnapshot().ui(), phase1.latestSnapshot().state());
-        LlmReply reply = llmClient.completeWithSystem(
-                sessionId, phase1.chronologicalHistory(), llmClient.uiSystemPrompt(), snapshotYaml);
-
-        for (int attempt = 0; attempt < 2; attempt++) {
-            try {
-                SplitReply split = yamlCodec.splitReply(reply.text(), reply.truncated(), "Đã cập nhật giao diện.");
-                if (split.yamlContent() == null) {
-                    throw new CodecException("Thiếu khối ```a2ui-yaml cho lệnh /edit-ui");
-                }
-                DecodedUiBlock decoded = yamlCodec.decodeUiBlock(split.yamlContent());
-                // Dry-run materialization and validation before entering Phase 3 transaction.
-                materializeUiDraft(decoded, phase1.latestSnapshot());
-                return Phase2Result.forUi(split.prose(), decoded);
-            } catch (CodecException | InvalidInputException ex) {
-                log.warn("Invalid /edit-ui YAML on attempt={} sessionId={}: {}",
-                        attempt + 1, sessionId, ex.getMessage());
-                if (attempt == 1) {
-                    break;
-                }
-                try {
-                    reply = llmClient.completeRepair(
-                            sessionId,
-                            phase1.chronologicalHistory(),
-                            llmClient.uiSystemPrompt(),
-                            snapshotYaml,
-                            reply.text(),
-                            "Khối a2ui-yaml bị lỗi: " + ex.getMessage()
-                                    + ". Hãy gửi lại đúng 1 khối ```a2ui-yaml dạng block không dùng {} hay [] đã sửa lỗi.");
-                } catch (AppException llmErr) {
-                    log.warn("Repair LLM call failed for /edit-ui sessionId={} code={}",
-                            sessionId, llmErr.getErrorCode());
-                    break;
-                }
+    private Phase2Result executePhase2(UUID sessionId, ChatRoute route, Phase1Result phase1) {
+        return switch (route) {
+            case NORMAL -> Phase2Result.textOnly(
+                    llmClient.complete(sessionId, phase1.chronologicalHistory()));
+            case EDIT_UI -> {
+                UiTurnOutcome outcome = chatUiService.generateUi(
+                        sessionId, phase1.chronologicalHistory(), phase1.latestSnapshot());
+                yield outcome.uiBlock() != null
+                        ? Phase2Result.forUi(outcome.prose(), outcome.uiBlock())
+                        : Phase2Result.textOnly(outcome.prose());
             }
-        }
-        return Phase2Result.textOnly(
-                "Mình chưa tạo được cấu trúc giao diện hợp lệ lần này. Bạn hãy thử diễn đạt lại yêu cầu /edit-ui ngắn gọn hơn nhé.");
-    }
-
-    private Phase2Result executeEditStateBranch(UUID sessionId, Phase1Result phase1) {
-        String snapshotYaml = yamlCodec.encodeSnapshot(
-                phase1.latestSnapshot().ui(), phase1.latestSnapshot().state());
-        LlmReply reply = llmClient.completeWithSystem(
-                sessionId, phase1.chronologicalHistory(), llmClient.stateSystemPrompt(), snapshotYaml);
-
-        for (int attempt = 0; attempt < 2; attempt++) {
-            try {
-                SplitReply split = yamlCodec.splitReply(reply.text(), reply.truncated(), "Đã cập nhật trạng thái.");
-                if (split.yamlContent() == null) {
-                    throw new CodecException("Thiếu khối ```a2ui-yaml cho lệnh /edit-state");
-                }
-                ObjectNode fullState = yamlCodec.decodeFullState(split.yamlContent());
-                uiValidator.validateStateObject(fullState);
-                return Phase2Result.forState(split.prose(), fullState);
-            } catch (CodecException | InvalidInputException ex) {
-                log.warn("Invalid /edit-state YAML on attempt={} sessionId={}: {}",
-                        attempt + 1, sessionId, ex.getMessage());
-                if (attempt == 1) {
-                    break;
-                }
-                try {
-                    reply = llmClient.completeRepair(
-                            sessionId,
-                            phase1.chronologicalHistory(),
-                            llmClient.stateSystemPrompt(),
-                            snapshotYaml,
-                            reply.text(),
-                            "Khối a2ui-yaml trạng thái bị lỗi: " + ex.getMessage()
-                                    + ". Hãy gửi lại đúng 1 khối ```a2ui-yaml dạng block không dùng {} hay [] đã sửa lỗi.");
-                } catch (AppException llmErr) {
-                    log.warn("Repair LLM call failed for /edit-state sessionId={} code={}",
-                            sessionId, llmErr.getErrorCode());
-                    break;
-                }
+            case EDIT_STATE -> {
+                StateTurnOutcome outcome = chatStateService.generateState(
+                        sessionId, phase1.chronologicalHistory(), phase1.latestSnapshot());
+                yield outcome.fullState() != null
+                        ? Phase2Result.forState(outcome.prose(), outcome.fullState())
+                        : Phase2Result.textOnly(outcome.prose());
             }
-        }
-        return Phase2Result.textOnly(
-                "Mình chưa cập nhật được trạng thái hợp lệ lần này. Bạn hãy thử lại lệnh /edit-state rõ hơn nhé.");
+        };
     }
 
     private SendMessageResponse persistPhase3Artifacts(
@@ -308,45 +225,21 @@ public class ChatService {
             Phase2Result phase2,
             ChatMessage aiMessage) {
         if (phase2.uiBlock() != null) {
-            // Re-read latest snapshot inside Phase 3 so any user PUT /state during Phase 2 is preserved.
-            UiSnapshot freshBase = loadLatestSnapshot(sessionId);
-            UiDraft draft = materializeUiDraft(phase2.uiBlock(), freshBase);
-
-            Instant now = Instant.now();
-            ChatUi savedUi = chatUiRepository.saveAndFlush(
-                    new ChatUi(aiMessage.getId(), serializeJson(draft.ui()), now));
-            ChatState savedState = chatStateRepository.saveAndFlush(
-                    new ChatState(aiMessage.getId(), serializeJson(draft.state()), now));
-
+            UiPersistResult persisted = chatUiService.persistGeneratedUi(sessionId, aiMessage.getId(), phase2.uiBlock());
             return new SendMessageResponse(
                     toMessageResponse(phase1.userMessage(), false),
                     toMessageResponse(aiMessage, true),
-                    new UiResponse(
-                            savedUi.getMessageId(),
-                            savedUi.getVersion(),
-                            draft.ui(),
-                            reactUiConverter.toReactTree(draft.ui()),
-                            savedUi.getUpdatedAt()),
-                    new StateResponse(savedState.getMessageId(), savedState.getVersion(), draft.state(), savedState.getUpdatedAt()));
+                    persisted.ui(),
+                    persisted.state());
         }
 
         if (phase2.fullState() != null) {
-            UUID targetUiMsgId = phase1.latestSnapshot().messageId();
-            ChatState latestState = chatStateRepository.findById(targetUiMsgId)
-                    .orElseThrow(ResourceNotFoundException::chatState);
-            // Prevent Lost Update if REST PUT /state modified chat_state while Gemini was running in Phase 2.
-            if (!Objects.equals(latestState.getVersion(), phase1.latestSnapshot().stateVersion())) {
-                throw new AppException(ErrorCode.VERSION_CONFLICT);
-            }
-
-            latestState.replaceState(serializeJson(phase2.fullState()), Instant.now());
-            ChatState savedState = chatStateRepository.saveAndFlush(latestState);
-
+            StateResponse persisted = chatStateService.persistGeneratedState(phase1.latestSnapshot(), phase2.fullState());
             return new SendMessageResponse(
                     toMessageResponse(phase1.userMessage(), false),
                     toMessageResponse(aiMessage, false),
                     null,
-                    new StateResponse(savedState.getMessageId(), savedState.getVersion(), phase2.fullState(), savedState.getUpdatedAt()));
+                    persisted);
         }
 
         return new SendMessageResponse(
@@ -354,32 +247,6 @@ public class ChatService {
                 toMessageResponse(aiMessage, false),
                 null,
                 null);
-    }
-
-    private UiDraft materializeUiDraft(DecodedUiBlock block, UiSnapshot base) {
-        uiValidator.validateUi(block.ui());
-
-        JsonNode finalState;
-        if (block.statePresent()) {
-            uiValidator.validateStateObject(block.state());
-            finalState = block.state();
-        } else {
-            finalState = base != null ? base.state() : jsonMapper.createObjectNode();
-        }
-        return new UiDraft(block.ui(), finalState);
-    }
-
-    private UiSnapshot loadLatestSnapshot(UUID sessionId) {
-        List<ChatUi> latestList = chatUiRepository.findLatestBySessionId(sessionId, PageRequest.of(0, 1));
-        if (latestList.isEmpty()) {
-            return null;
-        }
-        ChatUi ui = latestList.getFirst();
-        ChatState state = chatStateRepository.findById(ui.getMessageId()).orElse(null);
-        JsonNode uiNode = parseJson(ui.getUiJson());
-        JsonNode stateNode = state != null ? parseJson(state.getStateJson()) : jsonMapper.createObjectNode();
-        Long stateVersion = state != null ? state.getVersion() : null;
-        return new UiSnapshot(ui.getMessageId(), uiNode, stateNode, stateVersion);
     }
 
     private static RouteCommand parseCommand(String content) {
@@ -410,22 +277,6 @@ public class ChatService {
     private void requireSession(UUID sessionId) {
         if (sessionId == null || !sessionRepository.existsById(sessionId)) {
             throw ResourceNotFoundException.chatSession();
-        }
-    }
-
-    private JsonNode parseJson(String raw) {
-        try {
-            return jsonMapper.readTree(raw);
-        } catch (JacksonException ex) {
-            throw new AppException(ErrorCode.INTERNAL_ERROR);
-        }
-    }
-
-    private String serializeJson(JsonNode node) {
-        try {
-            return jsonMapper.writeValueAsString(node);
-        } catch (JacksonException ex) {
-            throw new AppException(ErrorCode.INTERNAL_ERROR);
         }
     }
 
@@ -489,12 +340,6 @@ public class ChatService {
     }
 
     private record RouteCommand(ChatRoute route, String instruction) {
-    }
-
-    private record UiSnapshot(UUID messageId, JsonNode ui, JsonNode state, Long stateVersion) {
-    }
-
-    private record UiDraft(JsonNode ui, JsonNode state) {
     }
 
     private record Phase1Result(

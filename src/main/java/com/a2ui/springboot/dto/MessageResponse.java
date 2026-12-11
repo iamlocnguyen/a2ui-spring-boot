@@ -9,7 +9,7 @@ import java.util.UUID;
  *
  * @param id message identifier
  * @param sessionId owning session identifier
- * @param role sender role ({@code user} or {@code ai})
+ * @param role sender role ({@code USER} or {@code AI})
  * @param content text body of the message
  * @param createdAt creation timestamp
  * @param hasUi whether a {@code chat_ui} record is attached to this message

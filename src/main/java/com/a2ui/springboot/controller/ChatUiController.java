@@ -4,6 +4,7 @@ import com.a2ui.springboot.dto.ReplaceStateRequest;
 import com.a2ui.springboot.dto.ReplaceUiRequest;
 import com.a2ui.springboot.dto.StateResponse;
 import com.a2ui.springboot.dto.UiResponse;
+import com.a2ui.springboot.service.ChatStateService;
 import com.a2ui.springboot.service.ChatUiService;
 import jakarta.validation.Valid;
 import java.util.UUID;
@@ -26,6 +27,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class ChatUiController {
 
     private final ChatUiService chatUiService;
+    private final ChatStateService chatStateService;
 
     /**
      * Fetches the UI structure attached to a message.
@@ -68,7 +70,7 @@ public class ChatUiController {
     public ResponseEntity<StateResponse> getState(
             @PathVariable UUID sessionId,
             @PathVariable UUID messageId) {
-        return ResponseEntity.ok(chatUiService.getState(sessionId, messageId));
+        return ResponseEntity.ok(chatStateService.getState(sessionId, messageId));
     }
 
     /**
@@ -84,6 +86,6 @@ public class ChatUiController {
             @PathVariable UUID sessionId,
             @PathVariable UUID messageId,
             @Valid @RequestBody ReplaceStateRequest request) {
-        return ResponseEntity.ok(chatUiService.replaceState(sessionId, messageId, request));
+        return ResponseEntity.ok(chatStateService.replaceState(sessionId, messageId, request));
     }
 }
