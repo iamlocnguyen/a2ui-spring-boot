@@ -4,8 +4,8 @@ import java.math.BigInteger;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
@@ -35,8 +35,6 @@ import tools.jackson.databind.node.ObjectNode;
 @RequiredArgsConstructor
 public class A2uiYamlCodec {
 
-    private static final Pattern A2UI_FENCE =
-            Pattern.compile("(?ms)^```a2ui-yaml[ \\t]*\\R(.*?)^```[ \\t]*$");
     private static final long MAX_SAFE_JS_INT = 9_007_199_254_740_991L;
     private static final JsonNodeFactory NODE_FACTORY = JsonNodeFactory.instance;
 
@@ -89,6 +87,23 @@ public class A2uiYamlCodec {
             ObjectNode state) {
     }
 
+    /**
+     * Decoded YAML payload from an {@code AUTO} turn, representing either a UI replacement block
+     * ({@code uiBlock != null}) or a state-only replacement ({@code fullState != null}).
+     *
+     * @param uiBlock decoded UI block when the YAML root declares {@code u}, else {@code null}
+     * @param fullState decoded full state object when the YAML is state-only, else {@code null}
+     */
+    public record DecodedAutoBlock(
+            DecodedUiBlock uiBlock,
+            ObjectNode fullState) {
+
+        /** Returns {@code true} if the payload defines a UI layout ({@code u:}). */
+        public boolean isUi() {
+            return uiBlock != null;
+        }
+    }
+
     /** Checked-style runtime exception raised when LLM YAML output violates the A2UI YAML contract. */
     public static final class CodecException extends RuntimeException {
 
@@ -114,26 +129,47 @@ public class A2uiYamlCodec {
      */
     public SplitReply splitReply(String rawReply, boolean truncated, String defaultProse) {
         String text = rawReply == null ? "" : rawReply;
-        boolean hasOpenFence = text.contains("```a2ui-yaml");
-        if (truncated && hasOpenFence) {
+        StringBuilder proseOut = new StringBuilder();
+        FenceSplitter splitter = new FenceSplitter(proseOut::append);
+        splitter.accept(text);
+        splitter.finish();
+        return finalizeSplit(proseOut.toString(), splitter, truncated, defaultProse);
+    }
+
+    /**
+     * Finalizes prose and YAML extraction from a completed {@link FenceSplitter} instance so
+     * streaming and batch turns enforce identical fence validation rules.
+     *
+     * @param streamedProse accumulated prose emitted outside the fence
+     * @param splitter completed {@link FenceSplitter} holding fence state and captured YAML
+     * @param truncated whether Gemini stopped due to {@code MAX_TOKENS}
+     * @param defaultProse fallback prose if the model returned only a YAML block
+     * @return split prose and optional YAML body
+     * @throws CodecException if the YAML block is truncated, unclosed, empty, or duplicated
+     */
+    public SplitReply finalizeSplit(
+            String streamedProse,
+            FenceSplitter splitter,
+            boolean truncated,
+            String defaultProse) {
+        if (truncated && splitter.opened()) {
             throw new CodecException("Phản hồi bị cắt cụt giữa khối a2ui-yaml, hãy viết ngắn gọn hơn");
         }
-        Matcher matcher = A2UI_FENCE.matcher(text);
-        if (!matcher.find()) {
-            if (hasOpenFence) {
-                throw new CodecException("Khối a2ui-yaml chưa được đóng bằng ```");
-            }
-            return new SplitReply(text.strip(), null);
-        }
-        String yamlBody = matcher.group(1).strip();
-        String prose = (text.substring(0, matcher.start()) + text.substring(matcher.end())).strip();
-        if (prose.contains("```a2ui-yaml")) {
+        if (splitter.duplicated()) {
             throw new CodecException("Chỉ được phép trả về đúng 1 khối a2ui-yaml");
         }
+        if (splitter.opened() && !splitter.closed()) {
+            throw new CodecException("Khối a2ui-yaml chưa được đóng bằng ```");
+        }
+        String cleanProse = streamedProse == null ? "" : streamedProse.strip();
+        if (!splitter.valid()) {
+            return new SplitReply(cleanProse, null);
+        }
+        String yamlBody = splitter.block().strip();
         if (yamlBody.isEmpty()) {
             throw new CodecException("Khối a2ui-yaml không được rỗng");
         }
-        String finalProse = prose.isEmpty() ? defaultProse : prose;
+        String finalProse = cleanProse.isEmpty() ? defaultProse : cleanProse;
         return new SplitReply(finalProse, yamlBody);
     }
 
@@ -147,6 +183,46 @@ public class A2uiYamlCodec {
      */
     public DecodedUiBlock decodeUiBlock(String yamlText) {
         JsonNode rootNode = parseStrictYaml(yamlText);
+        return decodeUiFromRoot(rootNode);
+    }
+
+    /**
+     * Decodes a compact {@code AUTO} YAML block in a single parse pass, dispatching between a UI
+     * block (when root declares {@code u:}) and a state-only replacement object.
+     *
+     * @param yamlText raw YAML content from inside {@code ```a2ui-yaml}
+     * @return decoded UI or state payload
+     * @throws CodecException if YAML syntax or schema rules are violated
+     */
+    public DecodedAutoBlock decodeAutoBlock(String yamlText) {
+        JsonNode rootNode = parseStrictYaml(yamlText);
+        ObjectNode root = requireObject(rootNode, "root", Set.of());
+        if (root.has("u")) {
+            return new DecodedAutoBlock(decodeUiFromRoot(root), null);
+        }
+        return new DecodedAutoBlock(null, root);
+    }
+
+    /**
+     * Checks whether a decoded UI block produces the exact same canonical UI and state as the
+     * current persisted snapshot so redundant no-op updates can be skipped.
+     *
+     * @param block candidate decoded UI block
+     * @param existingUi current persisted canonical UI JSON (nullable)
+     * @param existingState current persisted state JSON (nullable)
+     * @return {@code true} if applying {@code block} would change nothing
+     */
+    public boolean isEquivalentUi(DecodedUiBlock block, JsonNode existingUi, JsonNode existingState) {
+        if (block == null || existingUi == null || !Objects.equals(block.ui(), existingUi)) {
+            return false;
+        }
+        if (!block.statePresent()) {
+            return true;
+        }
+        return Objects.equals(block.state(), existingState);
+    }
+
+    private DecodedUiBlock decodeUiFromRoot(JsonNode rootNode) {
         ObjectNode root = requireObject(rootNode, "root", Set.of("u", "s"));
 
         boolean statePresent = root.has("s");

@@ -12,18 +12,11 @@ import com.a2ui.springboot.exception.ResourceNotFoundException;
 import com.a2ui.springboot.repository.ChatMessageRepository;
 import com.a2ui.springboot.repository.ChatSessionRepository;
 import com.a2ui.springboot.repository.ChatStateRepository;
-import com.a2ui.springboot.service.A2uiYamlCodec.CodecException;
-import com.a2ui.springboot.service.A2uiYamlCodec.SplitReply;
 import com.a2ui.springboot.service.ChatUiService.UiSnapshot;
-import com.a2ui.springboot.service.LlmClient.LlmReply;
 import java.time.Instant;
-import java.util.List;
-import java.util.Objects;
 import java.util.UUID;
-import java.util.function.Supplier;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -35,25 +28,17 @@ import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
 /**
- * Manages all {@code chat_state} operations: REST {@code GET/PUT /state} endpoints and the
- * {@code /edit-state} Gemini generation + Phase 3 persistence flow.
- *
- * <p>Intentionally has no class-level {@code @Transactional} so Phase 2 Gemini calls in
- * {@link #generateState} never hold a database connection.
+ * Manages all {@code chat_state} operations: REST {@code GET/PUT /state} endpoints, state object
+ * validation, Phase 1 action-state persistence, and Phase 3 persistence.
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class ChatStateService {
 
-    private static final String FALLBACK_MESSAGE =
-            "Mình chưa cập nhật được trạng thái hợp lệ lần này. Bạn hãy thử lại lệnh /edit-state rõ hơn nhé.";
-
     private final ChatSessionRepository sessionRepository;
     private final ChatMessageRepository messageRepository;
     private final ChatStateRepository chatStateRepository;
-    private final LlmClient llmClient;
-    private final A2uiYamlCodec yamlCodec;
     private final UiValidator uiValidator;
     private final JsonMapper jsonMapper;
     private final TransactionTemplate transactionTemplate;
@@ -71,90 +56,71 @@ public class ChatStateService {
         requireOwnedMessage(sessionId, messageId);
         ChatState state = chatStateRepository.findById(messageId)
                 .orElseThrow(ResourceNotFoundException::chatState);
-        log.info("Fetched chat_state sessionId={} messageId={} version={}",
-                sessionId, messageId, state.getVersion());
+        log.info("Fetched chat_state sessionId={} messageId={}", sessionId, messageId);
         return toStateResponse(state, parseStoredJson(state.getStateJson()));
     }
 
     /**
-     * Replaces the entire {@code chat_state} JSON object via REST without touching {@code chat_ui}.
+     * Replaces the entire {@code chat_state} JSON object via REST using Last-Write-Wins semantics
+     * without modifying {@code chat_ui}.
      *
      * @param sessionId owning session identifier
      * @param messageId target AI message identifier
-     * @param request replacement request with {@code baseVersion} and full state JSON object
-     * @return persisted state object and incremented state version
+     * @param request replacement request with full state JSON object
+     * @return persisted state object
      */
     public StateResponse replaceState(UUID sessionId, UUID messageId, ReplaceStateRequest request) {
         uiValidator.validateStateObject(request.state());
         String serialized = serializeJson(request.state());
 
-        return executeInTxWithVersionGuard(() -> {
+        StateResponse result = transactionTemplate.execute(status -> {
             requireOwnedAiMessage(sessionId, messageId);
             ChatState existing = chatStateRepository.findById(messageId)
                     .orElseThrow(ResourceNotFoundException::chatState);
-            verifyVersion(request.baseVersion(), existing.getVersion());
 
             existing.replaceState(serialized, Instant.now());
             ChatState saved = chatStateRepository.saveAndFlush(existing);
-            log.info("Replaced chat_state sessionId={} messageId={} version={} stateBytes={}",
-                    sessionId, messageId, saved.getVersion(), serialized.length());
+            log.info("Replaced chat_state sessionId={} messageId={} stateBytes={}",
+                    sessionId, messageId, serialized.length());
             return toStateResponse(saved, request.state());
         });
-    }
-
-    /**
-     * Phase 2 (outside transaction): calls Gemini for an {@code /edit-state} turn with up to 1
-     * repair retry and validates the full replacement state object.
-     *
-     * @param sessionId session identifier for logging
-     * @param chronologicalHistory ordered chat history including the {@code /edit-state} user turn
-     * @param latestSnapshot existing UI/State snapshot in the session (must be non-null)
-     * @return {@link StateTurnOutcome} carrying prose and optional validated {@link ObjectNode}
-     */
-    StateTurnOutcome generateState(UUID sessionId, List<ChatMessage> chronologicalHistory, UiSnapshot latestSnapshot) {
-        String snapshotYaml = yamlCodec.encodeSnapshot(latestSnapshot.ui(), latestSnapshot.state());
-        LlmReply reply = llmClient.completeWithSystem(
-                sessionId, chronologicalHistory, llmClient.stateSystemPrompt(), snapshotYaml);
-
-        for (int attempt = 0; attempt < 2; attempt++) {
-            try {
-                SplitReply split = yamlCodec.splitReply(reply.text(), reply.truncated(), "Đã cập nhật trạng thái.");
-                if (split.yamlContent() == null) {
-                    throw new CodecException("Thiếu khối ```a2ui-yaml cho lệnh /edit-state");
-                }
-                ObjectNode fullState = yamlCodec.decodeFullState(split.yamlContent());
-                uiValidator.validateStateObject(fullState);
-                return new StateTurnOutcome(split.prose(), fullState);
-            } catch (CodecException | InvalidInputException ex) {
-                log.warn("Invalid /edit-state YAML on attempt={} sessionId={}: {}",
-                        attempt + 1, sessionId, ex.getMessage());
-                if (attempt == 1) {
-                    break;
-                }
-                try {
-                    reply = llmClient.completeRepair(
-                            sessionId,
-                            chronologicalHistory,
-                            llmClient.stateSystemPrompt(),
-                            snapshotYaml,
-                            reply.text(),
-                            "Khối a2ui-yaml trạng thái bị lỗi: " + ex.getMessage()
-                                    + ". Hãy gửi lại đúng 1 khối ```a2ui-yaml dạng block không dùng {} hay [] đã sửa lỗi.");
-                } catch (AppException llmErr) {
-                    log.warn("Repair LLM call failed for /edit-state sessionId={} code={}",
-                            sessionId, llmErr.getErrorCode());
-                    break;
-                }
-            }
+        if (result == null) {
+            throw new AppException(ErrorCode.INTERNAL_ERROR);
         }
-        return new StateTurnOutcome(FALLBACK_MESSAGE, null);
+        return result;
     }
 
     /**
-     * Phase 3 (must run inside an active transaction): checks that {@code chat_state.version} has
-     * not changed since Phase 1 to prevent Lost Updates, then replaces {@code state_json}.
+     * Validates that a decoded full state payload is a NUL-free JSON object.
      *
-     * @param baseSnapshot snapshot captured in Phase 1 (target UI message and expected version)
+     * @param fullState decoded JSON state object
+     */
+    void validateState(ObjectNode fullState) {
+        uiValidator.validateStateObject(fullState);
+    }
+
+    /**
+     * Persists updated client state carried inside a {@code UiActionRequest} during Phase 1 so the
+     * subsequent LLM call sees the exact state the user submitted.
+     *
+     * @param messageId active UI message identifier
+     * @param newState validated JSON object from the client
+     */
+    void overwriteStateInTx(UUID messageId, JsonNode newState) {
+        Assert.state(TransactionSynchronizationManager.isActualTransactionActive(),
+                "ChatStateService.overwriteStateInTx must run inside Phase 1 transaction");
+        uiValidator.validateStateObject(newState);
+        ChatState existing = chatStateRepository.findById(messageId)
+                .orElseThrow(ResourceNotFoundException::chatState);
+        existing.replaceState(serializeJson(newState), Instant.now());
+        chatStateRepository.saveAndFlush(existing);
+    }
+
+    /**
+     * Phase 3 (must run inside an active transaction): replaces {@code state_json} for the active
+     * UI message using Last-Write-Wins semantics.
+     *
+     * @param baseSnapshot snapshot captured in Phase 1 (target UI message)
      * @param fullState validated full replacement state object from Phase 2
      * @return updated {@link StateResponse}
      */
@@ -165,26 +131,10 @@ public class ChatStateService {
         UUID targetUiMsgId = baseSnapshot.messageId();
         ChatState latestState = chatStateRepository.findById(targetUiMsgId)
                 .orElseThrow(ResourceNotFoundException::chatState);
-        // Prevent Lost Update if REST PUT /state modified chat_state while Gemini was running in Phase 2.
-        if (!Objects.equals(latestState.getVersion(), baseSnapshot.stateVersion())) {
-            throw new AppException(ErrorCode.VERSION_CONFLICT);
-        }
 
         latestState.replaceState(serializeJson(fullState), Instant.now());
         ChatState savedState = chatStateRepository.saveAndFlush(latestState);
         return toStateResponse(savedState, fullState);
-    }
-
-    private <T> T executeInTxWithVersionGuard(Supplier<T> action) {
-        try {
-            T result = transactionTemplate.execute(status -> action.get());
-            if (result == null) {
-                throw new AppException(ErrorCode.INTERNAL_ERROR);
-            }
-            return result;
-        } catch (ObjectOptimisticLockingFailureException ex) {
-            throw new AppException(ErrorCode.VERSION_CONFLICT);
-        }
     }
 
     private ChatMessage requireOwnedMessage(UUID sessionId, UUID messageId) {
@@ -210,12 +160,6 @@ public class ChatStateService {
         }
     }
 
-    private static void verifyVersion(Long expectedVersion, Long actualVersion) {
-        if (expectedVersion == null || actualVersion == null || !expectedVersion.equals(actualVersion)) {
-            throw new AppException(ErrorCode.VERSION_CONFLICT);
-        }
-    }
-
     private String serializeJson(JsonNode node) {
         try {
             return jsonMapper.writeValueAsString(node);
@@ -234,12 +178,6 @@ public class ChatStateService {
     }
 
     private static StateResponse toStateResponse(ChatState state, JsonNode parsedState) {
-        return new StateResponse(state.getMessageId(), state.getVersion(), parsedState, state.getUpdatedAt());
-    }
-
-    /**
-     * Phase 2 result of an {@code /edit-state} turn ({@code fullState} is {@code null} on fallback).
-     */
-    record StateTurnOutcome(String prose, ObjectNode fullState) {
+        return new StateResponse(state.getMessageId(), parsedState, state.getUpdatedAt());
     }
 }

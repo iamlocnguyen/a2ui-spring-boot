@@ -2,10 +2,12 @@ package com.a2ui.springboot.exception;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.ConstraintViolationException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
@@ -14,14 +16,19 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
+import tools.jackson.databind.json.JsonMapper;
 
 @Slf4j
 @RestControllerAdvice
+@RequiredArgsConstructor
 public class GlobalExceptionHandler {
 
+    private final JsonMapper jsonMapper;
+
     @ExceptionHandler(AppException.class)
-    public ResponseEntity<ApiErrorResponse> handleAppException(
+    public ResponseEntity<?> handleAppException(
             AppException ex,
             HttpServletRequest request) {
         ErrorCode errorCode = ex.getErrorCode();
@@ -31,7 +38,7 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ResponseEntity<ApiErrorResponse> handleValidation(
+    public ResponseEntity<?> handleValidation(
             MethodArgumentNotValidException ex,
             HttpServletRequest request) {
         List<ApiErrorResponse.FieldErrorDetail> fieldErrors = ex.getBindingResult()
@@ -54,7 +61,7 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(ConstraintViolationException.class)
-    public ResponseEntity<ApiErrorResponse> handleConstraintViolation(
+    public ResponseEntity<?> handleConstraintViolation(
             ConstraintViolationException ex,
             HttpServletRequest request) {
         List<ApiErrorResponse.FieldErrorDetail> fieldErrors = ex.getConstraintViolations()
@@ -74,7 +81,7 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
-    public ResponseEntity<ApiErrorResponse> handleTypeMismatch(
+    public ResponseEntity<?> handleTypeMismatch(
             MethodArgumentTypeMismatchException ex,
             HttpServletRequest request) {
         String paramName = ex.getName();
@@ -88,7 +95,7 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
-    public ResponseEntity<ApiErrorResponse> handleUnreadableMessage(
+    public ResponseEntity<?> handleUnreadableMessage(
             HttpMessageNotReadableException ex,
             HttpServletRequest request) {
         log.warn("Unreadable request body on {} {}: {}",
@@ -97,7 +104,7 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
-    public ResponseEntity<ApiErrorResponse> handleMethodNotSupported(
+    public ResponseEntity<?> handleMethodNotSupported(
             HttpRequestMethodNotSupportedException ex,
             HttpServletRequest request) {
         log.warn("Method not allowed on {} {}", request.getMethod(), request.getRequestURI());
@@ -105,7 +112,7 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
-    public ResponseEntity<ApiErrorResponse> handleMediaTypeNotSupported(
+    public ResponseEntity<?> handleMediaTypeNotSupported(
             HttpMediaTypeNotSupportedException ex,
             HttpServletRequest request) {
         log.warn("Unsupported media type on {} {}: {}",
@@ -114,23 +121,15 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(NoResourceFoundException.class)
-    public ResponseEntity<ApiErrorResponse> handleNoResourceFound(
+    public ResponseEntity<?> handleNoResourceFound(
             NoResourceFoundException ex,
             HttpServletRequest request) {
         log.warn("No resource found on {} {}", request.getMethod(), request.getRequestURI());
         return buildResponse(ErrorCode.RESOURCE_NOT_FOUND, null, request, null);
     }
 
-    @ExceptionHandler(ObjectOptimisticLockingFailureException.class)
-    public ResponseEntity<ApiErrorResponse> handleOptimisticLock(
-            ObjectOptimisticLockingFailureException ex,
-            HttpServletRequest request) {
-        log.warn("Optimistic lock conflict on {} {}", request.getMethod(), request.getRequestURI());
-        return buildResponse(ErrorCode.VERSION_CONFLICT, null, request, null);
-    }
-
     @ExceptionHandler(DataIntegrityViolationException.class)
-    public ResponseEntity<ApiErrorResponse> handleDataIntegrity(
+    public ResponseEntity<?> handleDataIntegrity(
             DataIntegrityViolationException ex,
             HttpServletRequest request) {
         log.warn("Data integrity violation on {} {}", request.getMethod(), request.getRequestURI(), ex);
@@ -138,14 +137,14 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(Exception.class)
-    public ResponseEntity<ApiErrorResponse> handleUnexpected(
+    public ResponseEntity<?> handleUnexpected(
             Exception ex,
             HttpServletRequest request) {
         log.error("Unhandled exception on {} {}", request.getMethod(), request.getRequestURI(), ex);
         return buildResponse(ErrorCode.INTERNAL_ERROR, null, request, null);
     }
 
-    private static ResponseEntity<ApiErrorResponse> buildResponse(
+    private ResponseEntity<?> buildResponse(
             ErrorCode errorCode,
             String message,
             HttpServletRequest request,
@@ -155,6 +154,31 @@ public class GlobalExceptionHandler {
                 message,
                 request.getRequestURI(),
                 fieldErrors);
-        return ResponseEntity.status(errorCode.getStatus()).body(body);
+
+        // Clear route-level producible media types (e.g. text/event-stream on /messages/stream)
+        // so pre-stream 4xx/5xx responses can still be negotiated cleanly.
+        request.removeAttribute(HandlerMapping.PRODUCIBLE_MEDIA_TYPES_ATTRIBUTE);
+
+        if (isSseOnlyAccept(request)) {
+            String payload = "event: error\ndata: " + jsonMapper.writeValueAsString(body) + "\n\n";
+            return ResponseEntity.status(errorCode.getStatus())
+                    .contentType(MediaType.TEXT_EVENT_STREAM)
+                    .body(payload.getBytes(StandardCharsets.UTF_8));
+        }
+
+        return ResponseEntity.status(errorCode.getStatus())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(body);
+    }
+
+    private static boolean isSseOnlyAccept(HttpServletRequest request) {
+        String accept = request.getHeader("Accept");
+        if (accept == null || accept.isBlank()) {
+            return false;
+        }
+        String lower = accept.toLowerCase();
+        return lower.contains("text/event-stream")
+                && !lower.contains("application/json")
+                && !lower.contains("*/*");
     }
 }

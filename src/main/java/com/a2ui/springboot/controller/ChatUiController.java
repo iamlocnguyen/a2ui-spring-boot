@@ -78,7 +78,7 @@ public class ChatUiController {
      *
      * @param sessionId owning session identifier
      * @param messageId target AI message identifier
-     * @param request full state JSON object and expected {@code baseVersion}
+     * @param request full state JSON object
      * @return {@code 200 OK} with {@link StateResponse}
      */
     @PutMapping("/state")

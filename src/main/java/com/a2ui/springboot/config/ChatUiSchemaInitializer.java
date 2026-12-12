@@ -43,6 +43,9 @@ public class ChatUiSchemaInitializer implements ApplicationRunner {
                             ADD CONSTRAINT fk_chat_state_ui
                             FOREIGN KEY (message_id) REFERENCES chat_ui(message_id) ON DELETE CASCADE;
                     END IF;
+                    -- Drop legacy NOT NULL version columns if present so Last-Write-Wins inserts succeed.
+                    ALTER TABLE chat_ui DROP COLUMN IF EXISTS version;
+                    ALTER TABLE chat_state DROP COLUMN IF EXISTS version;
                 END $$;
                 """);
         log.info("Verified 1-to-1 CASCADE foreign keys for chat_ui and chat_state");

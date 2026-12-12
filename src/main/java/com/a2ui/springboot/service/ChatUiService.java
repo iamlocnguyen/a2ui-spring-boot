@@ -15,18 +15,13 @@ import com.a2ui.springboot.repository.ChatMessageRepository;
 import com.a2ui.springboot.repository.ChatSessionRepository;
 import com.a2ui.springboot.repository.ChatStateRepository;
 import com.a2ui.springboot.repository.ChatUiRepository;
-import com.a2ui.springboot.service.A2uiYamlCodec.CodecException;
 import com.a2ui.springboot.service.A2uiYamlCodec.DecodedUiBlock;
-import com.a2ui.springboot.service.A2uiYamlCodec.SplitReply;
-import com.a2ui.springboot.service.LlmClient.LlmReply;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
-import java.util.function.Supplier;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.PageRequest;
-import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -38,10 +33,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Manages all {@code chat_ui} operations: REST {@code GET/PUT /ui} endpoints, latest UI/State
- * snapshot loading, and the {@code /edit-ui} Gemini generation + Phase 3 persistence flow.
- *
- * <p>Intentionally has no class-level {@code @Transactional} so Phase 2 Gemini calls in
- * {@link #generateUi} never hold a database connection.
+ * snapshot loading, dry-run UI validation, and Phase 3 persistence.
  */
 @Slf4j
 @Service
@@ -49,15 +41,11 @@ import tools.jackson.databind.json.JsonMapper;
 public class ChatUiService {
 
     private static final String EMPTY_STATE_JSON = "{}";
-    private static final String FALLBACK_MESSAGE =
-            "Mình chưa tạo được cấu trúc giao diện hợp lệ lần này. Bạn hãy thử diễn đạt lại yêu cầu /edit-ui ngắn gọn hơn nhé.";
 
     private final ChatSessionRepository sessionRepository;
     private final ChatMessageRepository messageRepository;
     private final ChatUiRepository chatUiRepository;
     private final ChatStateRepository chatStateRepository;
-    private final LlmClient llmClient;
-    private final A2uiYamlCodec yamlCodec;
     private final UiValidator uiValidator;
     private final ReactUiConverter reactUiConverter;
     private final JsonMapper jsonMapper;
@@ -76,35 +64,29 @@ public class ChatUiService {
         requireOwnedMessage(sessionId, messageId);
         ChatUi ui = chatUiRepository.findById(messageId)
                 .orElseThrow(ResourceNotFoundException::chatUi);
-        log.info("Fetched chat_ui sessionId={} messageId={} version={}",
-                sessionId, messageId, ui.getVersion());
+        log.info("Fetched chat_ui sessionId={} messageId={}", sessionId, messageId);
         return toUiResponse(ui, parseStoredJson(ui.getUiJson()));
     }
 
     /**
-     * Creates or replaces the full {@code chat_ui} layout for an AI message via REST.
-     *
-     * <p>On first creation, automatically initializes the paired 1-to-1 {@code chat_state} record
-     * as {@code {}} in the same transaction so the pair is never half-initialized.
+     * Creates (and initializes an empty {@code chat_state}) or replaces the full {@code chat_ui}
+     * layout for an AI message via REST using Last-Write-Wins semantics.
      *
      * @param sessionId owning session identifier
      * @param messageId target AI message identifier
-     * @param request replacement request containing optional {@code baseVersion} and full UI JSON
-     * @return persisted UI payload and updated version
+     * @param request replacement request containing full UI JSON
+     * @return persisted UI payload
      */
     public UiResponse replaceUi(UUID sessionId, UUID messageId, ReplaceUiRequest request) {
         uiValidator.validateUi(request.ui());
         String serialized = serializeJson(request.ui());
 
-        return executeInTxWithVersionGuard(() -> {
+        UiResponse result = transactionTemplate.execute(status -> {
             requireOwnedAiMessage(sessionId, messageId);
             Instant now = Instant.now();
             ChatUi existing = chatUiRepository.findById(messageId).orElse(null);
 
             if (existing == null) {
-                if (request.baseVersion() != null) {
-                    throw new AppException(ErrorCode.VERSION_CONFLICT);
-                }
                 ChatUi createdUi = chatUiRepository.saveAndFlush(new ChatUi(messageId, serialized, now));
                 // Pair 1-to-1 chat_state immediately so GET/PUT /state works right away.
                 chatStateRepository.saveAndFlush(new ChatState(messageId, EMPTY_STATE_JSON, now));
@@ -113,16 +95,16 @@ public class ChatUiService {
                 return toUiResponse(createdUi, request.ui());
             }
 
-            if (request.baseVersion() == null) {
-                throw new InvalidInputException("baseVersion là bắt buộc khi cập nhật giao diện đã tồn tại");
-            }
-            verifyVersion(request.baseVersion(), existing.getVersion());
             existing.replaceUi(serialized, now);
             ChatUi saved = chatUiRepository.saveAndFlush(existing);
-            log.info("Replaced chat_ui sessionId={} messageId={} version={} uiBytes={}",
-                    sessionId, messageId, saved.getVersion(), serialized.length());
+            log.info("Replaced chat_ui sessionId={} messageId={} uiBytes={}",
+                    sessionId, messageId, serialized.length());
             return toUiResponse(saved, request.ui());
         });
+        if (result == null) {
+            throw new AppException(ErrorCode.INTERNAL_ERROR);
+        }
+        return result;
     }
 
     /**
@@ -141,59 +123,7 @@ public class ChatUiService {
         ChatState state = chatStateRepository.findById(ui.getMessageId()).orElse(null);
         JsonNode uiNode = parseStoredJson(ui.getUiJson());
         JsonNode stateNode = state != null ? parseStoredJson(state.getStateJson()) : jsonMapper.createObjectNode();
-        Long stateVersion = state != null ? state.getVersion() : null;
-        return new UiSnapshot(ui.getMessageId(), uiNode, stateNode, stateVersion);
-    }
-
-    /**
-     * Phase 2 (outside transaction): calls Gemini for an {@code /edit-ui} turn with up to 1 repair
-     * retry and dry-run validates the resulting UI graph before Phase 3 persistence.
-     *
-     * @param sessionId session identifier for logging
-     * @param chronologicalHistory ordered conversation history including the {@code /edit-ui} turn
-     * @param latestSnapshot existing UI/State snapshot in the session, or {@code null} on first UI
-     * @return {@link UiTurnOutcome} carrying prose and optional validated {@link DecodedUiBlock}
-     */
-    UiTurnOutcome generateUi(UUID sessionId, List<ChatMessage> chronologicalHistory, UiSnapshot latestSnapshot) {
-        String snapshotYaml = latestSnapshot == null
-                ? null
-                : yamlCodec.encodeSnapshot(latestSnapshot.ui(), latestSnapshot.state());
-        LlmReply reply = llmClient.completeWithSystem(
-                sessionId, chronologicalHistory, llmClient.uiSystemPrompt(), snapshotYaml);
-
-        for (int attempt = 0; attempt < 2; attempt++) {
-            try {
-                SplitReply split = yamlCodec.splitReply(reply.text(), reply.truncated(), "Đã cập nhật giao diện.");
-                if (split.yamlContent() == null) {
-                    throw new CodecException("Thiếu khối ```a2ui-yaml cho lệnh /edit-ui");
-                }
-                DecodedUiBlock decoded = yamlCodec.decodeUiBlock(split.yamlContent());
-                // Dry-run materialization and validation before entering Phase 3 transaction.
-                materializeDraft(decoded, latestSnapshot);
-                return new UiTurnOutcome(split.prose(), decoded);
-            } catch (CodecException | InvalidInputException ex) {
-                log.warn("Invalid /edit-ui YAML on attempt={} sessionId={}: {}",
-                        attempt + 1, sessionId, ex.getMessage());
-                if (attempt == 1) {
-                    break;
-                }
-                try {
-                    reply = llmClient.completeRepair(
-                            sessionId,
-                            chronologicalHistory,
-                            llmClient.uiSystemPrompt(),
-                            snapshotYaml,
-                            reply.text(),
-                            "Khối a2ui-yaml bị lỗi: " + ex.getMessage()
-                                    + ". Hãy gửi lại đúng 1 khối ```a2ui-yaml dạng block không dùng {} hay [] đã sửa lỗi.");
-                } catch (AppException llmErr) {
-                    log.warn("Repair LLM call failed for /edit-ui sessionId={} code={}",
-                            sessionId, llmErr.getErrorCode());
-                    break;
-                }
-            }
-        }
-        return new UiTurnOutcome(FALLBACK_MESSAGE, null);
+        return new UiSnapshot(ui.getMessageId(), uiNode, stateNode);
     }
 
     /**
@@ -222,7 +152,18 @@ public class ChatUiService {
 
         return new UiPersistResult(
                 toUiResponse(savedUi, draft.ui()),
-                new StateResponse(savedState.getMessageId(), savedState.getVersion(), draft.state(), savedState.getUpdatedAt()));
+                new StateResponse(savedState.getMessageId(), draft.state(), savedState.getUpdatedAt()));
+    }
+
+    /**
+     * Validates a decoded UI block against graph/whitelist rules and dry-run materializes its
+     * combined UI + state draft before entering Phase 3 persistence.
+     *
+     * @param block decoded UI block from YAML
+     * @param base latest persisted UI/state snapshot (nullable)
+     */
+    void validateDraft(DecodedUiBlock block, UiSnapshot base) {
+        materializeDraft(block, base);
     }
 
     private UiDraft materializeDraft(DecodedUiBlock block, UiSnapshot base) {
@@ -236,18 +177,6 @@ public class ChatUiService {
             finalState = base != null ? base.state() : jsonMapper.createObjectNode();
         }
         return new UiDraft(block.ui(), finalState);
-    }
-
-    private <T> T executeInTxWithVersionGuard(Supplier<T> action) {
-        try {
-            T result = transactionTemplate.execute(status -> action.get());
-            if (result == null) {
-                throw new AppException(ErrorCode.INTERNAL_ERROR);
-            }
-            return result;
-        } catch (ObjectOptimisticLockingFailureException ex) {
-            throw new AppException(ErrorCode.VERSION_CONFLICT);
-        }
     }
 
     private ChatMessage requireOwnedMessage(UUID sessionId, UUID messageId) {
@@ -273,12 +202,6 @@ public class ChatUiService {
         }
     }
 
-    private static void verifyVersion(Long expectedVersion, Long actualVersion) {
-        if (expectedVersion == null || actualVersion == null || !expectedVersion.equals(actualVersion)) {
-            throw new AppException(ErrorCode.VERSION_CONFLICT);
-        }
-    }
-
     private String serializeJson(JsonNode node) {
         try {
             return jsonMapper.writeValueAsString(node);
@@ -299,7 +222,6 @@ public class ChatUiService {
     private UiResponse toUiResponse(ChatUi ui, JsonNode parsedUi) {
         return new UiResponse(
                 ui.getMessageId(),
-                ui.getVersion(),
                 parsedUi,
                 reactUiConverter.toReactTree(parsedUi),
                 ui.getUpdatedAt());
@@ -308,13 +230,7 @@ public class ChatUiService {
     /**
      * Immutable snapshot of the latest UI and state in a session, safe to carry across phases.
      */
-    record UiSnapshot(UUID messageId, JsonNode ui, JsonNode state, Long stateVersion) {
-    }
-
-    /**
-     * Phase 2 result of an {@code /edit-ui} turn ({@code uiBlock} is {@code null} on fallback).
-     */
-    record UiTurnOutcome(String prose, DecodedUiBlock uiBlock) {
+    record UiSnapshot(UUID messageId, JsonNode ui, JsonNode state) {
     }
 
     /**

@@ -1,42 +1,30 @@
-# A2UI Spring Boot (Layered Monolith)
+# A2UI Spring Boot
 
-**Spring Boot 4.2.0** + **Spring Data JPA** + **PostgreSQL 19** (Java 25, Maven Wrapper `3.9.13`), tổ chức gọn theo kiến trúc **Layered Monolith** 1 module Maven với đúng 6 package dưới `com.a2ui.springboot`:
+**Spring Boot 4.2.0** + **Spring Data JPA** + **PostgreSQL 19** + **Spring AI 2.0.3 (Google Gemini native)** (Java 25, Maven Wrapper), tổ chức gọn trong 1 module Maven với đúng **7 package** dưới `com.a2ui.springboot`:
 
-- `A2uiSpringBootApplication.java`: Spring Boot entrypoint tại root package `com.a2ui.springboot`.
-- `config/`: `JpaConfig` (`@EnableJpaAuditing`, `Clock`), `WebConfig` (`VIA_DTO`, CORS).
-- `controller/`: `ChatApiController` (base mapping `404`/`409` cục bộ cho chat), `ChatSessionController`, `ChatMessageController`.
-- `service/`: `ChatDtoMapper`, `ChatSessionService`, `ChatMessageService`, `ChatSessionNotFoundException`.
-- `repository/`: `ChatSessionRepository`, `ChatMessageRepository`.
-- `entity/`: `ChatSession`, `ChatMessage`, `ChatConstraints`, `ChatSessionStatus`, `ChatMessageSender`, `ChatSessionAlreadyClosedException`.
-- `dto/`: `CreateChatSessionRequest`, `SendChatMessageRequest`, `ChatSessionResponse`, `ChatMessageResponse`.
-
-## Chạy bằng môi trường cô lập (`..\env\`)
-
-Cách khuyến nghị (tự compile + khởi động PostgreSQL + chạy Spring Boot):
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File d:\lab\a2ui\env\scripts\dev-up.ps1
-```
-
-Hoặc chạy thủ công trong shell đã nạp `env\scripts\env.ps1`:
-
-```powershell
-. d:\lab\a2ui\env\scripts\env.ps1
-cd d:\lab\a2ui\spring-boot
-.\mvnw.cmd spring-boot:run
-```
+- `A2uiSpringBootApplication.java`: Entrypoint + bean fallback khi chưa cấu hình `A2UI_LLM_API_KEY`.
+- `config/`: `WebConfig` (CORS `/api/**`), `ChatUiSchemaInitializer` (FK `ON DELETE CASCADE` idempotent).
+- `controller/`: `ChatController` (`/api/chat-sessions`), `ChatUiController` (`/ui`, `/state`), `A2uiCatalogController` (`/api/a2ui/catalog`).
+- `service/`: `ChatService`, `ChatStreamService`, `ChatUiService`, `ChatStateService`, `LlmClient`, `A2uiYamlCodec`, `FenceSplitter`, `UiValidator`, `ReactUiConverter`.
+- `repository/`: `ChatSessionRepository`, `ChatMessageRepository`, `ChatUiRepository`, `ChatStateRepository`.
+- `entity/`: `ChatSession`, `ChatMessage`, `ChatUi`, `ChatState`, `MessageRole`.
+- `dto/`: Java `record` DTOs (`CreateSessionRequest`, `SendMessageRequest`, `UiActionRequest`, `SendMessageResponse`, `SessionResponse`, `MessageResponse`, `UiResponse`, `StateResponse`, `ReplaceUiRequest`, `ReplaceStateRequest`, `A2uiCatalogResponse`).
+- `exception/`: `ErrorCode`, `AppException`, `ResourceNotFoundException`, `InvalidInputException`, `ApiErrorResponse`, `GlobalExceptionHandler`.
 
 ## API chính
-- `POST /api/chat-sessions`: mở phiên chat mới (hỗ trợ header `Idempotency-Key`, `title` tùy chọn).
-- `GET /api/chat-sessions` (`?page=0&size=20`): danh sách phiên chat mới nhất trước (`PagedModel`).
-- `GET /api/chat-sessions/{id}` & `PATCH /api/chat-sessions/{id}/close`: xem chi tiết & đóng phiên.
-- `POST /api/chat-sessions/{sessionId}/messages` & `GET /api/chat-sessions/{sessionId}/messages`: gửi & xem tin nhắn.
 
-## Chạy test
+- `POST /api/chat-sessions`, `GET /api/chat-sessions`, `DELETE /api/chat-sessions/{id}`
+- `GET /api/chat-sessions/{sessionId}/messages`
+- `POST /api/chat-sessions/{sessionId}/messages` (đồng bộ — hỗ trợ `AUTO`, `/edit-ui`, `/edit-state`, và `action`)
+- `POST /api/chat-sessions/{sessionId}/messages/stream` (SSE `text/event-stream`: `userMessage`, `delta`, `status`, `createSurface`, `updateComponents`, `updateDataModel`, `done`, `error`)
+- `GET/PUT /api/chat-sessions/{sessionId}/messages/{messageId}/ui`
+- `GET/PUT /api/chat-sessions/{sessionId}/messages/{messageId}/state`
+- `GET /api/a2ui/catalog`
+
+## Biên dịch bằng môi trường cô lập (`..\env\`)
 
 ```powershell
 . d:\lab\a2ui\env\scripts\env.ps1
-& d:\lab\a2ui\env\scripts\db-start.ps1
 cd d:\lab\a2ui\spring-boot
-.\mvnw.cmd test
+.\mvnw.cmd clean compile
 ```

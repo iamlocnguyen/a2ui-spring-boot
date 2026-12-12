@@ -4,7 +4,6 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
-import jakarta.persistence.Version;
 import java.time.Instant;
 import java.util.UUID;
 import lombok.AccessLevel;
@@ -14,9 +13,6 @@ import lombok.NoArgsConstructor;
 /**
  * Stores the dynamic user/application state JSON linked 1-to-1 with {@link ChatUi} via shared
  * primary key {@code message_id}.
- *
- * <p>Maintains its own {@link Version} counter separate from {@link ChatUi} so frequent user
- * interactions (form inputs, toggles, selections) do not lock or rewrite the UI layout row.
  */
 @Entity
 @Table(name = "chat_state")
@@ -30,11 +26,6 @@ public class ChatState {
 
     @Column(name = "state_json", nullable = false, columnDefinition = "TEXT")
     private String stateJson;
-
-    // Boxed Long stays null on new entities so Spring Data save() reliably chooses persist().
-    @Version
-    @Column(nullable = false)
-    private Long version;
 
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
