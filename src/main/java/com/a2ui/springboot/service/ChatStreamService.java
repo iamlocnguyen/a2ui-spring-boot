@@ -16,6 +16,7 @@ import com.a2ui.springboot.service.LlmClient.LlmReply;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -50,6 +51,7 @@ public class ChatStreamService {
     private final ChatService chatService;
     private final LlmClient llmClient;
     private final A2uiYamlCodec yamlCodec;
+    private final UserDbService userDbService;
 
     private final ExecutorService virtualExecutor = Executors.newVirtualThreadPerTaskExecutor();
 
@@ -123,12 +125,29 @@ public class ChatStreamService {
                     turn.sessionId(), ex.getClass().getSimpleName(), ex);
             sink.send("error", ApiErrorResponse.of(ErrorCode.INTERNAL_ERROR, null, requestPath, null));
         } finally {
+            userDbService.clearSessionQuery(turn.sessionId());
             chatService.releaseSessionLock(turn.sessionId(), lockToken);
             sink.complete();
         }
     }
 
     private Phase2Result executeStreamPhase2(PreparedTurn turn, SafeSseSink sink) {
+        if (turn.declaredDbAction() != null) {
+            Phase2Result directResult = chatService.executeDeclaredDbAction(turn);
+            if (!directResult.prose().isBlank()) {
+                sink.send("delta", Map.of("text", directResult.prose()));
+            }
+            return directResult;
+        }
+        Optional<Phase2Result> replayed = chatService.tryReplaySavedTemplate(turn);
+        if (replayed.isPresent()) {
+            Phase2Result replayResult = replayed.get();
+            if (!replayResult.prose().isBlank()) {
+                sink.send("delta", Map.of("text", replayResult.prose()));
+            }
+            return replayResult;
+        }
+
         StreamAccumulation acc = consumeStreamWithTransientRetry(turn, sink);
 
         if (LlmClient.isBlockedFinishReason(acc.lastFinishReason())) {

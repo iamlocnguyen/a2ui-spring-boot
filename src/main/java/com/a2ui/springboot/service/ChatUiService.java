@@ -48,6 +48,7 @@ public class ChatUiService {
     private final ChatStateRepository chatStateRepository;
     private final UiValidator uiValidator;
     private final ReactUiConverter reactUiConverter;
+    private final UserDbService userDbService;
     private final JsonMapper jsonMapper;
     private final TransactionTemplate transactionTemplate;
 
@@ -137,6 +138,30 @@ public class ChatUiService {
      * @return persisted {@link UiResponse} and {@link StateResponse}
      */
     UiPersistResult persistGeneratedUi(UUID sessionId, UUID aiMessageId, DecodedUiBlock uiBlock) {
+        return persistGeneratedUi(sessionId, aiMessageId, uiBlock, null, null, null);
+    }
+
+    /**
+     * Phase 3 (must run inside an active transaction): re-reads the latest snapshot so any user
+     * {@code PUT /state} edits during Phase 2 are preserved when {@code s:} is omitted, then saves
+     * {@code chat_ui} (plus optional live query metadata) and {@code chat_state} atomically under
+     * {@code aiMessageId}.
+     *
+     * @param sessionId owning session identifier
+     * @param aiMessageId identifier of the newly saved AI {@link ChatMessage}
+     * @param uiBlock validated decoded UI block from Phase 2
+     * @param sourceDbKey optional user DB key recorded from Phase 2 tool queries
+     * @param sourceSql optional {@code SELECT} SQL recorded from Phase 2 tool queries
+     * @param sourceBindKey optional state bind key for query rows
+     * @return persisted {@link UiResponse} and {@link StateResponse}
+     */
+    UiPersistResult persistGeneratedUi(
+            UUID sessionId,
+            UUID aiMessageId,
+            DecodedUiBlock uiBlock,
+            String sourceDbKey,
+            String sourceSql,
+            String sourceBindKey) {
         Assert.state(TransactionSynchronizationManager.isActualTransactionActive(),
                 "ChatUiService.persistGeneratedUi must run inside Phase 3 transaction");
 
@@ -145,8 +170,16 @@ public class ChatUiService {
         UiDraft draft = materializeDraft(uiBlock, freshBase);
 
         Instant now = Instant.now();
-        ChatUi savedUi = chatUiRepository.saveAndFlush(
-                new ChatUi(aiMessageId, serializeJson(draft.ui()), now));
+        ChatUi newUi = new ChatUi(aiMessageId, serializeJson(draft.ui()), now);
+        if (sourceDbKey != null && sourceSql != null) {
+            String resolvedBindKey = (sourceBindKey != null && !sourceBindKey.isBlank())
+                    ? sourceBindKey
+                    : SavedUiService.resolveDataBindKey(draft.ui(), draft.state()).orElse(null);
+            if (resolvedBindKey != null) {
+                newUi.attachSourceQuery(sourceDbKey, sourceSql, resolvedBindKey);
+            }
+        }
+        ChatUi savedUi = chatUiRepository.saveAndFlush(newUi);
         ChatState savedState = chatStateRepository.saveAndFlush(
                 new ChatState(aiMessageId, serializeJson(draft.state()), now));
 
@@ -168,6 +201,7 @@ public class ChatUiService {
 
     private UiDraft materializeDraft(DecodedUiBlock block, UiSnapshot base) {
         uiValidator.validateUi(block.ui());
+        userDbService.validateDeclaredDbActionsInUi(block.ui());
 
         JsonNode finalState;
         if (block.statePresent()) {

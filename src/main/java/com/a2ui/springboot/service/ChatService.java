@@ -23,9 +23,15 @@ import com.a2ui.springboot.service.A2uiYamlCodec.SplitReply;
 import com.a2ui.springboot.service.ChatUiService.UiPersistResult;
 import com.a2ui.springboot.service.ChatUiService.UiSnapshot;
 import com.a2ui.springboot.service.LlmClient.LlmReply;
+import com.a2ui.springboot.service.SavedUiService.ReplayedTemplate;
+import com.a2ui.springboot.service.UserDbService.ActionDbResult;
+import com.a2ui.springboot.service.UserDbService.QueryResult;
+import com.a2ui.springboot.service.UserDbService.RecordedQuery;
+import com.a2ui.springboot.service.UserDbService.SqlKind;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -73,6 +79,8 @@ public class ChatService {
     private final A2uiYamlCodec yamlCodec;
     private final ChatUiService chatUiService;
     private final ChatStateService chatStateService;
+    private final UserDbService userDbService;
+    private final SavedUiService savedUiService;
     private final JsonMapper jsonMapper;
     private final TransactionTemplate transactionTemplate;
 
@@ -182,6 +190,7 @@ public class ChatService {
                     response.aiMessage().id(), response.aiMessage().hasUi(), elapsedMs);
             return response;
         } finally {
+            userDbService.clearSessionQuery(sessionId);
             releaseSessionLock(sessionId, lockToken);
         }
     }
@@ -253,7 +262,7 @@ public class ChatService {
                     ? null
                     : yamlCodec.encodeSnapshot(latestSnapshot.ui(), latestSnapshot.state());
             return new PreparedTurn(
-                    sessionId, command.route(), userMessage, chronological, latestSnapshot, snapshotYaml, null);
+                    sessionId, command.route(), userMessage, chronological, latestSnapshot, snapshotYaml, null, null, null);
         });
         if (turn == null) {
             throw new AppException(ErrorCode.INTERNAL_ERROR);
@@ -369,7 +378,8 @@ public class ChatService {
         }
 
         String buttonLabel = validateActionComponent(latestSnapshot.ui(), action);
-        // Save the latest client form state immediately in Phase 1 so Gemini sees exact submitted inputs.
+        JsonNode declaredDbAction = extractDeclaredDbAction(latestSnapshot.ui(), action.sourceComponentId());
+        // Save the latest client form state immediately in Phase 1 so Gemini or direct DB action sees exact inputs.
         chatStateService.overwriteStateInTx(latestSnapshot.messageId(), action.state());
         UiSnapshot freshSnapshot = new UiSnapshot(
                 latestSnapshot.messageId(), latestSnapshot.ui(), action.state());
@@ -389,7 +399,23 @@ public class ChatService {
         String snapshotYaml = yamlCodec.encodeSnapshot(freshSnapshot.ui(), freshSnapshot.state());
         String actionContext = buildActionContext(action, buttonLabel);
         return new PreparedTurn(
-                sessionId, ChatRoute.AUTO, userMessage, chronological, freshSnapshot, snapshotYaml, actionContext);
+                sessionId,
+                ChatRoute.AUTO,
+                userMessage,
+                chronological,
+                freshSnapshot,
+                snapshotYaml,
+                actionContext,
+                declaredDbAction,
+                action.payload());
+    }
+
+    private static JsonNode extractDeclaredDbAction(JsonNode ui, String sourceComponentId) {
+        JsonNode nodes = ui != null ? ui.get("nodes") : null;
+        JsonNode component = nodes != null ? nodes.get(sourceComponentId) : null;
+        JsonNode action = component != null ? component.get("action") : null;
+        JsonNode db = action != null && action.isObject() ? action.get("db") : null;
+        return db != null && db.isObject() ? db.deepCopy() : null;
     }
 
     private String validateActionComponent(JsonNode ui, UiActionRequest action) {
@@ -440,6 +466,14 @@ public class ChatService {
     }
 
     private Phase2Result executeSyncPhase2(PreparedTurn turn) {
+        if (turn.declaredDbAction() != null) {
+            return executeDeclaredDbAction(turn);
+        }
+        Optional<Phase2Result> replayed = tryReplaySavedTemplate(turn);
+        if (replayed.isPresent()) {
+            return replayed.get();
+        }
+
         String systemPrompt = systemPromptFor(turn.route());
         LlmReply reply = llmClient.completeWithSystem(
                 turn.sessionId(),
@@ -479,6 +513,90 @@ public class ChatService {
         return Phase2Result.textOnly(fallbackMessageFor(turn.route()));
     }
 
+    /**
+     * Executes a declarative {@code action.db} operation directly against PostgreSQL without
+     * calling Gemini, updating {@code chat_state} on success or returning a friendly error message.
+     *
+     * @param turn prepared action turn carrying {@code declaredDbAction}
+     * @return {@link Phase2Result} for Phase 3 persistence
+     */
+    Phase2Result executeDeclaredDbAction(PreparedTurn turn) {
+        JsonNode dbSpec = turn.declaredDbAction();
+        JsonNode baseState = turn.latestSnapshot() != null ? turn.latestSnapshot().state() : null;
+        ActionDbResult res = userDbService.executeDeclaredAction(dbSpec, baseState, turn.actionPayload());
+        if (!res.success()) {
+            return Phase2Result.textOnly(res.message());
+        }
+
+        ObjectNode nextState = baseState instanceof ObjectNode obj
+                ? obj.deepCopy()
+                : jsonMapper.createObjectNode();
+
+        if (res.kind() == SqlKind.SELECT) {
+            String targetKey = dbSpec.path("target").asString("rows");
+            if (targetKey.isBlank()) {
+                targetKey = "rows";
+            }
+            nextState.set(targetKey, jsonMapper.valueToTree(res.rows()));
+            nextState.put("rowCount", res.rows().size());
+        } else {
+            applyClearPaths(nextState, dbSpec.get("clear"));
+            String refreshSql = dbSpec.path("refreshSql").asString(null);
+            if (refreshSql != null && !refreshSql.isBlank()) {
+                String dbKey = userDbService.requireValidDbKey(dbSpec.path("k").asString(null));
+                QueryResult refreshed = userDbService.executeSelect(dbKey, refreshSql);
+                String targetKey = dbSpec.path("target").asString("rows");
+                if (targetKey.isBlank()) {
+                    targetKey = "rows";
+                }
+                nextState.set(targetKey, jsonMapper.valueToTree(refreshed.rows()));
+                nextState.put("rowCount", refreshed.rows().size());
+            }
+        }
+        return Phase2Result.forState(res.message(), nextState);
+    }
+
+    /**
+     * Checks if a normal {@code AUTO} text turn matches a saved UI template and hydrates it directly
+     * from the live user database without calling Gemini.
+     *
+     * @param turn prepared chat turn
+     * @return {@link Phase2Result} when a saved template matches
+     */
+    Optional<Phase2Result> tryReplaySavedTemplate(PreparedTurn turn) {
+        if (turn.route() != ChatRoute.AUTO || turn.actionContext() != null || turn.declaredDbAction() != null) {
+            return Optional.empty();
+        }
+        Optional<ReplayedTemplate> match = savedUiService.tryReplayMatch(turn.userMessage().getContent());
+        return match.map(tpl -> Phase2Result.forSavedUi(
+                tpl.prose(), tpl.uiBlock(), tpl.sourceDbKey(), tpl.sourceSql(), tpl.sourceBindKey()));
+    }
+
+    private static void applyClearPaths(ObjectNode state, JsonNode clearNode) {
+        if (clearNode == null || !clearNode.isArray()) {
+            return;
+        }
+        for (JsonNode entry : clearNode) {
+            if (entry == null || !entry.isString() || entry.asString().isBlank()) {
+                continue;
+            }
+            String path = entry.asString().trim();
+            String[] segments = path.split("\\.");
+            ObjectNode current = state;
+            for (int i = 0; i < segments.length - 1; i++) {
+                JsonNode next = current.get(segments[i]);
+                if (!(next instanceof ObjectNode nextObj)) {
+                    current = null;
+                    break;
+                }
+                current = nextObj;
+            }
+            if (current != null) {
+                current.remove(segments[segments.length - 1]);
+            }
+        }
+    }
+
     private Phase2Result evaluateAutoReply(SplitReply split, UiSnapshot latestSnapshot) {
         if (split.yamlContent() == null) {
             return Phase2Result.textOnly(split.prose());
@@ -511,8 +629,15 @@ public class ChatService {
             Phase2Result phase2,
             ChatMessage aiMessage) {
         if (phase2.uiBlock() != null) {
+            RecordedQuery recorded = userDbService.consumeSessionQuery(turn.sessionId()).orElse(null);
+            String dbKey = phase2.sourceDbKey() != null
+                    ? phase2.sourceDbKey()
+                    : (recorded != null ? recorded.dbKey() : null);
+            String sql = phase2.sourceSql() != null
+                    ? phase2.sourceSql()
+                    : (recorded != null ? recorded.sql() : null);
             UiPersistResult persisted = chatUiService.persistGeneratedUi(
-                    turn.sessionId(), aiMessage.getId(), phase2.uiBlock());
+                    turn.sessionId(), aiMessage.getId(), phase2.uiBlock(), dbKey, sql, phase2.sourceBindKey());
             return new SendMessageResponse(
                     toMessageResponse(turn.userMessage(), false),
                     toMessageResponse(aiMessage, true),
@@ -639,20 +764,37 @@ public class ChatService {
             List<ChatMessage> chronologicalHistory,
             UiSnapshot latestSnapshot,
             String snapshotYaml,
-            String actionContext) {
+            String actionContext,
+            JsonNode declaredDbAction,
+            JsonNode actionPayload) {
     }
 
-    record Phase2Result(String prose, DecodedUiBlock uiBlock, ObjectNode fullState) {
+    record Phase2Result(
+            String prose,
+            DecodedUiBlock uiBlock,
+            ObjectNode fullState,
+            String sourceDbKey,
+            String sourceSql,
+            String sourceBindKey) {
         static Phase2Result textOnly(String prose) {
-            return new Phase2Result(prose, null, null);
+            return new Phase2Result(prose, null, null, null, null, null);
         }
 
         static Phase2Result forUi(String prose, DecodedUiBlock uiBlock) {
-            return new Phase2Result(prose, uiBlock, null);
+            return new Phase2Result(prose, uiBlock, null, null, null, null);
+        }
+
+        static Phase2Result forSavedUi(
+                String prose,
+                DecodedUiBlock uiBlock,
+                String sourceDbKey,
+                String sourceSql,
+                String sourceBindKey) {
+            return new Phase2Result(prose, uiBlock, null, sourceDbKey, sourceSql, sourceBindKey);
         }
 
         static Phase2Result forState(String prose, ObjectNode fullState) {
-            return new Phase2Result(prose, null, fullState);
+            return new Phase2Result(prose, null, fullState, null, null, null);
         }
     }
 }

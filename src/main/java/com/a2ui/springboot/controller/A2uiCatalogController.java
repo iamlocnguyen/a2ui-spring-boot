@@ -63,7 +63,7 @@ public class A2uiCatalogController {
                 new ComponentSpec("column", "col", "View", true, false, false, List.of("style")),
                 new ComponentSpec("row", "row", "View", true, false, false, List.of("style")),
                 new ComponentSpec("card", "card", "View", true, false, false, List.of("title", "variant", "style")),
-                new ComponentSpec("list", "lst", "View", true, false, false, List.of("style")),
+                new ComponentSpec("list", "lst", "View", true, true, false, List.of("style")),
                 new ComponentSpec("text", "txt", "Text", false, true, false, List.of("text", "numberOfLines", "variant", "style")),
                 new ComponentSpec("textInput", "ip", "TextInput", false, true, false, List.of("label", "placeholder", "multiline", "secureTextEntry", "editable", "maxLength", "keyboardType", "style")),
                 new ComponentSpec("button", "btn", "Pressable", false, false, true, List.of("label", "variant", "disabled", "style")),

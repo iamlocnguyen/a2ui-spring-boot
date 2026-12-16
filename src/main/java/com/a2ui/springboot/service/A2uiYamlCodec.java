@@ -104,6 +104,17 @@ public class A2uiYamlCodec {
         }
     }
 
+    /**
+     * Decoded payload returned by Gemini when saving a reusable UI template.
+     *
+     * @param prompts list of natural prompt variations for matching
+     * @param ui optional normalized canonical UI JSON ({@code v}, {@code root}, {@code nodes})
+     */
+    public record DecodedSaveUiBlock(
+            List<String> prompts,
+            ObjectNode ui) {
+    }
+
     /** Checked-style runtime exception raised when LLM YAML output violates the A2UI YAML contract. */
     public static final class CodecException extends RuntimeException {
 
@@ -204,6 +215,44 @@ public class A2uiYamlCodec {
     }
 
     /**
+     * Decodes a compact save-UI YAML block containing {@code prompts} (list of trigger phrases)
+     * and optional {@code u} (normalized layout tree).
+     *
+     * @param yamlText raw YAML content from inside {@code ```a2ui-yaml}
+     * @return {@link DecodedSaveUiBlock}
+     * @throws CodecException if YAML syntax or schema rules are violated
+     */
+    public DecodedSaveUiBlock decodeSaveUiBlock(String yamlText) {
+        JsonNode rootNode = parseStrictYaml(yamlText);
+        ObjectNode root = requireObject(rootNode, "root", Set.of("prompts", "u"));
+
+        JsonNode promptsNode = root.get("prompts");
+        if (promptsNode == null || !promptsNode.isArray() || promptsNode.isEmpty()) {
+            throw new CodecException("Trường prompts phải là danh sách chuỗi không rỗng");
+        }
+        java.util.List<String> prompts = new java.util.ArrayList<>(promptsNode.size());
+        for (JsonNode entry : promptsNode) {
+            if (entry != null && entry.isString() && !entry.asString().isBlank()) {
+                prompts.add(entry.asString().trim());
+            }
+        }
+        if (prompts.isEmpty()) {
+            throw new CodecException("Danh sách prompts không được rỗng");
+        }
+
+        ObjectNode canonicalUi = null;
+        if (root.has("u") && !root.get("u").isNull()) {
+            try {
+                canonicalUi = decodeCanonicalUi(root.get("u"));
+            } catch (CodecException ex) {
+                // Keep valid prompts and let SavedUiService fall back to the original validated UI.
+                canonicalUi = null;
+            }
+        }
+        return new DecodedSaveUiBlock(List.copyOf(prompts), canonicalUi);
+    }
+
+    /**
      * Checks whether a decoded UI block produces the exact same canonical UI and state as the
      * current persisted snapshot so redundant no-op updates can be skipped.
      *
@@ -234,7 +283,12 @@ public class A2uiYamlCodec {
             state = requireObject(root.get("s"), "s", Set.of());
         }
 
-        ObjectNode u = requireObject(root.get("u"), "u", Set.of("r", "n"));
+        ObjectNode canonicalUi = decodeCanonicalUi(root.get("u"));
+        return new DecodedUiBlock(canonicalUi, statePresent, state);
+    }
+
+    private ObjectNode decodeCanonicalUi(JsonNode uNode) {
+        ObjectNode u = requireObject(uNode, "u", Set.of("r", "n"));
         String rootId = requireString(u, "r", "u");
         ObjectNode rawNodes = requireObject(u.get("n"), "u.n", Set.of());
 
@@ -246,7 +300,7 @@ public class A2uiYamlCodec {
         for (Map.Entry<String, JsonNode> entry : rawNodes.properties()) {
             canonicalNodes.set(entry.getKey(), decodeNode(entry.getValue(), "u.n." + entry.getKey()));
         }
-        return new DecodedUiBlock(canonicalUi, statePresent, state);
+        return canonicalUi;
     }
 
     /**

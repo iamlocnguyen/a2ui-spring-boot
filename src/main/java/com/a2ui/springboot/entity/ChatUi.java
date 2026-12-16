@@ -27,6 +27,15 @@ public class ChatUi {
     @Column(name = "ui_json", nullable = false, columnDefinition = "TEXT")
     private String uiJson;
 
+    @Column(name = "source_db_key", length = 32)
+    private String sourceDbKey;
+
+    @Column(name = "source_sql", columnDefinition = "TEXT")
+    private String sourceSql;
+
+    @Column(name = "source_bind_key", length = 120)
+    private String sourceBindKey;
+
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
@@ -41,6 +50,19 @@ public class ChatUi {
         this.messageId = messageId;
         this.uiJson = uiJson;
         this.updatedAt = updatedAt;
+    }
+
+    /**
+     * Attaches optional live SQL query metadata used when saving this UI as a reusable template.
+     *
+     * @param sourceDbKey user database key ({@code retail}, {@code hr}, or {@code clinic})
+     * @param sourceSql validated {@code SELECT} statement
+     * @param sourceBindKey state key where query rows are bound (e.g. {@code rows})
+     */
+    public void attachSourceQuery(String sourceDbKey, String sourceSql, String sourceBindKey) {
+        this.sourceDbKey = sourceDbKey;
+        this.sourceSql = sourceSql;
+        this.sourceBindKey = sourceBindKey;
     }
 
     /**
