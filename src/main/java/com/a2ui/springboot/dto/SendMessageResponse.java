@@ -1,21 +1,26 @@
 package com.a2ui.springboot.dto;
 
 /**
- * REST response payload for {@code POST /api/chat-sessions/{sessionId}/messages}.
+ * REST response payload for {@code POST /api/chat-sessions/{sessionId}/messages} and the SSE
+ * {@code done} event.
  *
- * <p>For normal text exchanges, {@code ui} and {@code state} are {@code null}. For
- * {@code /edit-ui} exchanges, both {@code ui} and {@code state} are populated. For
- * {@code /edit-state} exchanges, {@code state} contains the updated state while {@code ui} is
- * {@code null}.
+ * <p>For normal text exchanges, all UI and state fields are {@code null}. For full UI creation or
+ * replacement, {@code ui} and {@code state} are populated. For incremental patch turns,
+ * {@code uiPatch} and/or {@code statePatch} carry only the sanitized deltas for the client to
+ * merge into its active UI/state.
  *
  * @param userMessage saved user message
  * @param aiMessage saved AI message (prose only, without raw YAML blocks)
- * @param ui created/updated UI payload when the exchange produced a {@code chat_ui} (nullable)
- * @param state created/updated state payload when the exchange produced/updated {@code chat_state} (nullable)
+ * @param ui full created/replaced UI payload when a turn produced a full {@code chat_ui} (nullable)
+ * @param state full state payload when a turn produced/replaced full {@code chat_state} (nullable)
+ * @param uiPatch incremental UI patch operations when a turn patched the existing UI (nullable)
+ * @param statePatch incremental state merge patch when a turn patched {@code chat_state} (nullable)
  */
 public record SendMessageResponse(
         MessageResponse userMessage,
         MessageResponse aiMessage,
         UiResponse ui,
-        StateResponse state) {
+        StateResponse state,
+        UiPatchPayload uiPatch,
+        StatePatchPayload statePatch) {
 }

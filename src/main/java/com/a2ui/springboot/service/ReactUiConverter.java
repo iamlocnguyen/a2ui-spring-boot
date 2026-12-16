@@ -89,6 +89,17 @@ public class ReactUiConverter {
     }
 
     /**
+     * Sanitized mutable fields ({@code props}, {@code bind}, {@code action}) for an updated node
+     * projected from a canonical flat node.
+     *
+     * @param props sanitized props object (always non-null, containing at least {@code style} for row/column)
+     * @param bind safe bind path, or {@code null} if absent/unsafe
+     * @param action sanitized action object, or {@code null} if absent/invalid
+     */
+    public record SanitizedNodeFields(ObjectNode props, String bind, ObjectNode action) {
+    }
+
+    /**
      * Converts a validated canonical flat {@code ui} JSON object into a nested React Native
      * {@code reactTree} JSON object ({@code { schemaVersion: 1, root: ... }}).
      *
@@ -106,18 +117,37 @@ public class ReactUiConverter {
             throw new InvalidInputException("Thiếu ui.root hoặc ui.nodes khi chuyển sang reactTree");
         }
 
-        String rootId = rootIdNode.asString();
-        JsonNode flatRoot = nodes.get(rootId);
+        ObjectNode rootElement = toReactSubtree(nodes, rootIdNode.asString());
+        ObjectNode wrapper = NODE_FACTORY.objectNode();
+        wrapper.put("schemaVersion", REACT_TREE_SCHEMA_VERSION);
+        wrapper.set("root", rootElement);
+        return wrapper;
+    }
+
+    /**
+     * Converts a validated subtree rooted at {@code subtreeRootId} within a canonical flat
+     * {@code nodes} map into a nested React Native {@code ReactUiNode} tree.
+     *
+     * @param nodes flat node map from canonical {@code ui.nodes}
+     * @param subtreeRootId identifier of the subtree root node
+     * @return nested {@code ReactUiNode} JSON object with sanitized props, styles, and array {@code children}
+     * @throws InvalidInputException if the root or any child node is missing, malformed, or cyclic
+     */
+    public ObjectNode toReactSubtree(JsonNode nodes, String subtreeRootId) {
+        if (nodes == null || !nodes.isObject() || subtreeRootId == null || subtreeRootId.isBlank()) {
+            throw new InvalidInputException("Thiếu dữ liệu node khi chuyển sang reactTree");
+        }
+        JsonNode flatRoot = nodes.get(subtreeRootId);
         if (flatRoot == null || !flatRoot.isObject()) {
-            throw new InvalidInputException("Node gốc ui.root không tồn tại trong ui.nodes");
+            throw new InvalidInputException("Node gốc " + subtreeRootId + " không tồn tại trong ui.nodes");
         }
 
-        Set<String> visited = new HashSet<>(nodes.size());
-        visited.add(rootId);
+        Set<String> visited = new HashSet<>();
+        visited.add(subtreeRootId);
 
-        ObjectNode rootElement = buildShellNode(rootId, flatRoot);
+        ObjectNode rootElement = buildShellNode(subtreeRootId, flatRoot);
         Deque<PendingNode> stack = new ArrayDeque<>();
-        stack.push(new PendingNode(rootId, rootElement));
+        stack.push(new PendingNode(subtreeRootId, rootElement));
 
         while (!stack.isEmpty()) {
             PendingNode current = stack.pop();
@@ -151,10 +181,40 @@ public class ReactUiConverter {
             }
         }
 
-        ObjectNode wrapper = NODE_FACTORY.objectNode();
-        wrapper.put("schemaVersion", REACT_TREE_SCHEMA_VERSION);
-        wrapper.set("root", rootElement);
-        return wrapper;
+        return rootElement;
+    }
+
+    /**
+     * Extracts and sanitizes the mutable fields ({@code props}, {@code bind}, {@code action}) of a
+     * canonical flat node after an incremental {@code upd} patch.
+     *
+     * @param flatNode canonical flat node object
+     * @return sanitized {@link SanitizedNodeFields}
+     */
+    public SanitizedNodeFields sanitizeNodeFields(JsonNode flatNode) {
+        if (flatNode == null || !flatNode.isObject()) {
+            throw new InvalidInputException("Node cập nhật không hợp lệ");
+        }
+        JsonNode typeNode = flatNode.get("type");
+        if (typeNode == null || !typeNode.isString()) {
+            throw new InvalidInputException("Node thiếu trường type hợp lệ");
+        }
+        String type = typeNode.asString();
+        if (!TYPE_TO_COMPONENT.containsKey(type)) {
+            throw new InvalidInputException("Loại component không được hỗ trợ trong reactTree: " + type);
+        }
+        ObjectNode props = sanitizeProps(type, flatNode.get("props"));
+        String bind = null;
+        JsonNode bindNode = flatNode.get("bind");
+        if (bindNode != null && bindNode.isString() && isSafeBindPath(bindNode.asString())) {
+            bind = bindNode.asString();
+        }
+        ObjectNode action = null;
+        JsonNode actionNode = flatNode.get("action");
+        if (actionNode != null && actionNode.isObject()) {
+            action = sanitizeAction(actionNode);
+        }
+        return new SanitizedNodeFields(props, bind, action);
     }
 
     private ObjectNode buildShellNode(String id, JsonNode flatNode) {

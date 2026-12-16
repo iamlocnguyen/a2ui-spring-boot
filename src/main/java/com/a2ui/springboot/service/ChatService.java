@@ -4,6 +4,7 @@ import com.a2ui.springboot.dto.MessageResponse;
 import com.a2ui.springboot.dto.SendMessageRequest;
 import com.a2ui.springboot.dto.SendMessageResponse;
 import com.a2ui.springboot.dto.SessionResponse;
+import com.a2ui.springboot.dto.StatePatchPayload;
 import com.a2ui.springboot.dto.StateResponse;
 import com.a2ui.springboot.dto.UiActionRequest;
 import com.a2ui.springboot.entity.ChatMessage;
@@ -19,11 +20,14 @@ import com.a2ui.springboot.repository.ChatUiRepository;
 import com.a2ui.springboot.service.A2uiYamlCodec.CodecException;
 import com.a2ui.springboot.service.A2uiYamlCodec.DecodedAutoBlock;
 import com.a2ui.springboot.service.A2uiYamlCodec.DecodedUiBlock;
+import com.a2ui.springboot.service.A2uiYamlCodec.DecodedUiPatchBlock;
 import com.a2ui.springboot.service.A2uiYamlCodec.SplitReply;
+import com.a2ui.springboot.service.ChatUiService.UiPatchPersistResult;
 import com.a2ui.springboot.service.ChatUiService.UiPersistResult;
 import com.a2ui.springboot.service.ChatUiService.UiSnapshot;
 import com.a2ui.springboot.service.LlmClient.LlmReply;
 import com.a2ui.springboot.service.SavedUiService.ReplayedTemplate;
+import com.a2ui.springboot.service.UiPatcher.UiPatchResult;
 import com.a2ui.springboot.service.UserDbService.ActionDbResult;
 import com.a2ui.springboot.service.UserDbService.QueryResult;
 import com.a2ui.springboot.service.UserDbService.RecordedQuery;
@@ -312,17 +316,21 @@ public class ChatService {
                 if (split.yamlContent() == null) {
                     throw new CodecException("Thiếu khối ```a2ui-yaml cho lệnh /edit-ui");
                 }
-                DecodedUiBlock decoded = yamlCodec.decodeUiBlock(split.yamlContent());
-                chatUiService.validateDraft(decoded, latestSnapshot);
-                yield Phase2Result.forUi(split.prose(), decoded);
+                DecodedAutoBlock decoded = yamlCodec.decodeEditUiBlock(split.yamlContent());
+                if (decoded.isUi()) {
+                    chatUiService.validateDraft(decoded.uiBlock(), latestSnapshot);
+                    yield Phase2Result.forUi(split.prose(), decoded.uiBlock());
+                }
+                chatUiService.validatePatchDraft(decoded.uiPatchBlock(), latestSnapshot);
+                yield Phase2Result.forUiPatch(split.prose(), decoded.uiPatchBlock());
             }
             case EDIT_STATE -> {
                 if (split.yamlContent() == null) {
                     throw new CodecException("Thiếu khối ```a2ui-yaml cho lệnh /edit-state");
                 }
-                ObjectNode fullState = yamlCodec.decodeFullState(split.yamlContent());
-                chatStateService.validateState(fullState);
-                yield Phase2Result.forState(split.prose(), fullState);
+                ObjectNode statePatch = yamlCodec.decodeStatePatch(split.yamlContent());
+                chatStateService.validatePatch(latestSnapshot, statePatch);
+                yield Phase2Result.forStatePatch(split.prose(), statePatch);
             }
         };
     }
@@ -612,16 +620,26 @@ public class ChatService {
             return Phase2Result.forUi(split.prose(), uiBlock);
         }
 
-        if (latestSnapshot == null) {
-            throw new InvalidInputException(
-                    "Phiên chat chưa có giao diện nào nên không thể chỉ trả về state; hãy tạo u: trước hoặc chỉ trả lời bằng chữ");
+        if (auto.isUiPatch()) {
+            DecodedUiPatchBlock patchBlock = auto.uiPatchBlock();
+            UiPatchResult dryRun = chatUiService.validatePatchDraft(patchBlock, latestSnapshot);
+            boolean uiUnchanged = Objects.equals(dryRun.updatedUi(), latestSnapshot.ui());
+            boolean stateUnchanged = !patchBlock.statePatchPresent()
+                    || Objects.equals(
+                            chatStateService.validatePatch(latestSnapshot, patchBlock.statePatch()),
+                            latestSnapshot.state());
+            if (uiUnchanged && stateUnchanged) {
+                return Phase2Result.textOnly(split.prose());
+            }
+            return Phase2Result.forUiPatch(split.prose(), patchBlock);
         }
-        ObjectNode fullState = auto.fullState();
-        chatStateService.validateState(fullState);
-        if (Objects.equals(fullState, latestSnapshot.state())) {
+
+        ObjectNode statePatch = auto.statePatch();
+        ObjectNode mergedState = chatStateService.validatePatch(latestSnapshot, statePatch);
+        if (Objects.equals(mergedState, latestSnapshot.state())) {
             return Phase2Result.textOnly(split.prose());
         }
-        return Phase2Result.forState(split.prose(), fullState);
+        return Phase2Result.forStatePatch(split.prose(), statePatch);
     }
 
     private SendMessageResponse persistPhase3Artifacts(
@@ -642,7 +660,24 @@ public class ChatService {
                     toMessageResponse(turn.userMessage(), false),
                     toMessageResponse(aiMessage, true),
                     persisted.ui(),
-                    persisted.state());
+                    persisted.state(),
+                    null,
+                    null);
+        }
+
+        if (phase2.uiPatchBlock() != null) {
+            RecordedQuery recorded = userDbService.consumeSessionQuery(turn.sessionId()).orElse(null);
+            String dbKey = recorded != null ? recorded.dbKey() : null;
+            String sql = recorded != null ? recorded.sql() : null;
+            UiPatchPersistResult patched = chatUiService.persistPatchedUi(
+                    turn.sessionId(), aiMessage.getId(), phase2.uiPatchBlock(), dbKey, sql, null);
+            return new SendMessageResponse(
+                    toMessageResponse(turn.userMessage(), false),
+                    toMessageResponse(aiMessage, true),
+                    null,
+                    null,
+                    patched.uiPatch(),
+                    patched.statePatch());
         }
 
         if (phase2.fullState() != null) {
@@ -652,12 +687,28 @@ public class ChatService {
                     toMessageResponse(turn.userMessage(), false),
                     toMessageResponse(aiMessage, false),
                     null,
-                    persisted);
+                    persisted,
+                    null,
+                    null);
+        }
+
+        if (phase2.statePatch() != null) {
+            StatePatchPayload patched = chatStateService.persistPatchedState(
+                    turn.latestSnapshot(), phase2.statePatch());
+            return new SendMessageResponse(
+                    toMessageResponse(turn.userMessage(), false),
+                    toMessageResponse(aiMessage, false),
+                    null,
+                    null,
+                    null,
+                    patched);
         }
 
         return new SendMessageResponse(
                 toMessageResponse(turn.userMessage(), false),
                 toMessageResponse(aiMessage, false),
+                null,
+                null,
                 null,
                 null);
     }
@@ -772,16 +823,22 @@ public class ChatService {
     record Phase2Result(
             String prose,
             DecodedUiBlock uiBlock,
+            DecodedUiPatchBlock uiPatchBlock,
             ObjectNode fullState,
+            ObjectNode statePatch,
             String sourceDbKey,
             String sourceSql,
             String sourceBindKey) {
         static Phase2Result textOnly(String prose) {
-            return new Phase2Result(prose, null, null, null, null, null);
+            return new Phase2Result(prose, null, null, null, null, null, null, null);
         }
 
         static Phase2Result forUi(String prose, DecodedUiBlock uiBlock) {
-            return new Phase2Result(prose, uiBlock, null, null, null, null);
+            return new Phase2Result(prose, uiBlock, null, null, null, null, null, null);
+        }
+
+        static Phase2Result forUiPatch(String prose, DecodedUiPatchBlock uiPatchBlock) {
+            return new Phase2Result(prose, null, uiPatchBlock, null, null, null, null, null);
         }
 
         static Phase2Result forSavedUi(
@@ -790,11 +847,15 @@ public class ChatService {
                 String sourceDbKey,
                 String sourceSql,
                 String sourceBindKey) {
-            return new Phase2Result(prose, uiBlock, null, sourceDbKey, sourceSql, sourceBindKey);
+            return new Phase2Result(prose, uiBlock, null, null, null, sourceDbKey, sourceSql, sourceBindKey);
         }
 
         static Phase2Result forState(String prose, ObjectNode fullState) {
-            return new Phase2Result(prose, null, fullState, null, null, null);
+            return new Phase2Result(prose, null, null, fullState, null, null, null, null);
+        }
+
+        static Phase2Result forStatePatch(String prose, ObjectNode statePatch) {
+            return new Phase2Result(prose, null, null, null, statePatch, null, null, null);
         }
     }
 }

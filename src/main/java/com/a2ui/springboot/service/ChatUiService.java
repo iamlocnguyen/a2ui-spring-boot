@@ -1,7 +1,9 @@
 package com.a2ui.springboot.service;
 
 import com.a2ui.springboot.dto.ReplaceUiRequest;
+import com.a2ui.springboot.dto.StatePatchPayload;
 import com.a2ui.springboot.dto.StateResponse;
+import com.a2ui.springboot.dto.UiPatchPayload;
 import com.a2ui.springboot.dto.UiResponse;
 import com.a2ui.springboot.entity.ChatMessage;
 import com.a2ui.springboot.entity.ChatState;
@@ -16,6 +18,8 @@ import com.a2ui.springboot.repository.ChatSessionRepository;
 import com.a2ui.springboot.repository.ChatStateRepository;
 import com.a2ui.springboot.repository.ChatUiRepository;
 import com.a2ui.springboot.service.A2uiYamlCodec.DecodedUiBlock;
+import com.a2ui.springboot.service.A2uiYamlCodec.DecodedUiPatchBlock;
+import com.a2ui.springboot.service.UiPatcher.UiPatchResult;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -47,6 +51,7 @@ public class ChatUiService {
     private final ChatUiRepository chatUiRepository;
     private final ChatStateRepository chatStateRepository;
     private final UiValidator uiValidator;
+    private final UiPatcher uiPatcher;
     private final ReactUiConverter reactUiConverter;
     private final UserDbService userDbService;
     private final JsonMapper jsonMapper;
@@ -199,6 +204,93 @@ public class ChatUiService {
         materializeDraft(block, base);
     }
 
+    /**
+     * Dry-run validates an incremental UI patch block (and optional state merge patch) against the
+     * Phase 1 snapshot before entering Phase 3 persistence.
+     *
+     * @param patchBlock decoded incremental UI patch operations and optional state merge patch
+     * @param base latest persisted UI/state snapshot
+     * @return {@link UiPatchResult} holding the dry-run patched canonical UI
+     */
+    UiPatchResult validatePatchDraft(DecodedUiPatchBlock patchBlock, UiSnapshot base) {
+        if (base == null || base.ui() == null) {
+            throw new InvalidInputException(
+                    "Phiên chat chưa có giao diện nào để áp dụng patch; hãy tạo u: trước");
+        }
+        UiPatchResult uiResult = uiPatcher.applyUiOps(base.ui(), patchBlock.ops());
+        if (patchBlock.statePatchPresent()) {
+            uiPatcher.applyStateMergePatch(base.state(), patchBlock.statePatch());
+        }
+        return uiResult;
+    }
+
+    /**
+     * Phase 3 (must run inside an active transaction): re-reads the latest snapshot so any user
+     * {@code PUT /state} edits during Phase 2 are preserved, applies the UI patch operations and
+     * optional state merge patch, persists full {@code chat_ui}/{@code chat_state} snapshots under
+     * {@code aiMessageId}, and returns the minimal sanitized patch payloads for the client.
+     *
+     * @param sessionId owning session identifier
+     * @param aiMessageId identifier of the newly saved AI {@link ChatMessage}
+     * @param patchBlock validated incremental UI patch block
+     * @param sourceDbKey optional user DB key recorded from Phase 2 tool queries
+     * @param sourceSql optional {@code SELECT} SQL recorded from Phase 2 tool queries
+     * @param sourceBindKey optional state bind key for query rows
+     * @return persisted {@link UiPatchPersistResult} containing sanitized {@code uiPatch} and optional {@code statePatch}
+     */
+    UiPatchPersistResult persistPatchedUi(
+            UUID sessionId,
+            UUID aiMessageId,
+            DecodedUiPatchBlock patchBlock,
+            String sourceDbKey,
+            String sourceSql,
+            String sourceBindKey) {
+        Assert.state(TransactionSynchronizationManager.isActualTransactionActive(),
+                "ChatUiService.persistPatchedUi must run inside Phase 3 transaction");
+
+        UiSnapshot freshBase = loadLatestSnapshot(sessionId);
+        if (freshBase == null || freshBase.ui() == null) {
+            throw new InvalidInputException("Không tìm thấy giao diện nền để áp dụng patch");
+        }
+
+        UiPatchResult uiResult = uiPatcher.applyUiOps(freshBase.ui(), patchBlock.ops());
+        JsonNode finalState;
+        StatePatchPayload statePatchPayload = null;
+        if (patchBlock.statePatchPresent()) {
+            finalState = uiPatcher.applyStateMergePatch(freshBase.state(), patchBlock.statePatch());
+            statePatchPayload = new StatePatchPayload(aiMessageId, patchBlock.statePatch());
+        } else {
+            finalState = freshBase.state() != null ? freshBase.state() : jsonMapper.createObjectNode();
+        }
+
+        Instant now = Instant.now();
+        ChatUi newUi = new ChatUi(aiMessageId, serializeJson(uiResult.updatedUi()), now);
+        if (sourceDbKey != null && sourceSql != null) {
+            String resolvedBindKey = (sourceBindKey != null && !sourceBindKey.isBlank())
+                    ? sourceBindKey
+                    : SavedUiService.resolveDataBindKey(uiResult.updatedUi(), finalState).orElse(null);
+            if (resolvedBindKey != null) {
+                newUi.attachSourceQuery(sourceDbKey, sourceSql, resolvedBindKey);
+            }
+        } else {
+            chatUiRepository.findById(freshBase.messageId()).ifPresent(prevUi -> {
+                if (prevUi.getSourceDbKey() != null && prevUi.getSourceSql() != null) {
+                    newUi.attachSourceQuery(
+                            prevUi.getSourceDbKey(),
+                            prevUi.getSourceSql(),
+                            prevUi.getSourceBindKey());
+                }
+            });
+        }
+
+        chatUiRepository.saveAndFlush(newUi);
+        chatStateRepository.saveAndFlush(new ChatState(aiMessageId, serializeJson(finalState), now));
+
+        return new UiPatchPersistResult(
+                new UiPatchPayload(freshBase.messageId(), aiMessageId, uiResult.reactOps()),
+                statePatchPayload);
+    }
+
     private UiDraft materializeDraft(DecodedUiBlock block, UiSnapshot base) {
         uiValidator.validateUi(block.ui());
         userDbService.validateDeclaredDbActionsInUi(block.ui());
@@ -271,6 +363,12 @@ public class ChatUiService {
      * Phase 3 persisted UI and state payloads returned to the client.
      */
     record UiPersistResult(UiResponse ui, StateResponse state) {
+    }
+
+    /**
+     * Phase 3 persisted incremental UI/state patch payloads returned to the client.
+     */
+    record UiPatchPersistResult(UiPatchPayload uiPatch, StatePatchPayload statePatch) {
     }
 
     private record UiDraft(JsonNode ui, JsonNode state) {

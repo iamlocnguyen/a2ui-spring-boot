@@ -319,10 +319,28 @@ public class ChatStreamService {
             }
             return;
         }
+        if (response.uiPatch() != null) {
+            UUID surfaceId = response.uiPatch().messageId();
+            sink.send("patchComponents", Map.of(
+                    "surfaceId", surfaceId,
+                    "patch", response.uiPatch()));
+            if (response.statePatch() != null) {
+                sink.send("patchDataModel", Map.of(
+                        "surfaceId", response.statePatch().messageId(),
+                        "patch", response.statePatch()));
+            }
+            return;
+        }
         if (response.state() != null) {
             sink.send("updateDataModel", Map.of(
                     "surfaceId", response.state().messageId(),
                     "state", response.state()));
+            return;
+        }
+        if (response.statePatch() != null) {
+            sink.send("patchDataModel", Map.of(
+                    "surfaceId", response.statePatch().messageId(),
+                    "patch", response.statePatch()));
         }
     }
 

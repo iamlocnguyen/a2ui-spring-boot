@@ -42,12 +42,13 @@ public class LlmClient {
     private static final String DEFAULT_SYSTEM_PROMPT =
             "Bạn là trợ lý AI hữu ích. Trả lời rõ ràng, ngắn gọn, đúng trọng tâm và cùng ngôn ngữ với người dùng.";
     private static final String DEFAULT_AUTO_SYSTEM_PROMPT =
-            "Bạn là trợ lý AI. Mặc định chỉ trả lời bằng chữ. Chỉ kèm 1 khối ```a2ui-yaml dạng block không dùng {} hay [] (t=ip cho textInput) khi người dùng yêu cầu tạo/sửa UI hoặc sửa state của UI đang có.";
+            "Bạn là trợ lý AI. Mặc định chỉ trả lời bằng chữ. Chỉ kèm 1 khối ```a2ui-yaml dạng block không dùng {} hay [] "
+                    + "(t=ip cho textInput) khi tạo UI mới (u:), sửa từng phần UI đang có (ops:), hoặc sửa từng phần state (sp:).";
     private static final String DEFAULT_UI_SYSTEM_PROMPT =
             "Bạn là trợ lý tạo/sửa giao diện A2UI bằng YAML dạng block không dùng {} hay [], "
-                    + "với t=ip cho textInput, trả trong khối ```a2ui-yaml.";
+                    + "với t=ip cho textInput; ưu tiên ops: khi sửa UI đang có hoặc u: khi tạo mới, trả trong khối ```a2ui-yaml.";
     private static final String DEFAULT_STATE_SYSTEM_PROMPT =
-            "Bạn là trợ lý cập nhật chat_state bằng YAML dạng block không dùng {} hay [], "
+            "Bạn là trợ lý cập nhật chat_state bằng JSON Merge Patch (sp:) dạng block YAML không dùng {} hay [], "
                     + "trả trong khối ```a2ui-yaml.";
     private static final String DEFAULT_SAVE_UI_SYSTEM_PROMPT =
             "Bạn là trợ lý lưu mẫu giao diện A2UI. Trả về đúng 1 khối ```a2ui-yaml gồm danh sách prompts tương ứng và cây u.";

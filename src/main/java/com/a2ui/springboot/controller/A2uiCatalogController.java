@@ -54,9 +54,11 @@ public class A2uiCatalogController {
                 new SseEventSpec("delta", "Phase 2 streaming", "Incremental prose fragment { text } outside YAML fence"),
                 new SseEventSpec("status", "Phase 2 status", "Lifecycle phase hints: building_ui, repairing_ui, ui_skipped"),
                 new SseEventSpec("createSurface", "Phase 3 committed", "A2UI v0.9 surface creation { surfaceId, catalogId }"),
-                new SseEventSpec("updateComponents", "Phase 3 committed", "A2UI v0.9 component tree update { surfaceId, ui }"),
-                new SseEventSpec("updateDataModel", "Phase 3 committed", "A2UI v0.9 state data model update { surfaceId, state }"),
-                new SseEventSpec("done", "Turn finished", "Complete SendMessageResponse { userMessage, aiMessage, ui, state }"),
+                new SseEventSpec("updateComponents", "Phase 3 committed", "A2UI v0.9 full component tree update { surfaceId, ui }"),
+                new SseEventSpec("patchComponents", "Phase 3 committed", "Incremental UI patch operations { surfaceId, patch }"),
+                new SseEventSpec("updateDataModel", "Phase 3 committed", "A2UI v0.9 full state data model update { surfaceId, state }"),
+                new SseEventSpec("patchDataModel", "Phase 3 committed", "Incremental RFC 7386 state merge patch { surfaceId, patch }"),
+                new SseEventSpec("done", "Turn finished", "Complete SendMessageResponse { userMessage, aiMessage, ui, state, uiPatch, statePatch }"),
                 new SseEventSpec("error", "Phase 2/3 failure", "Standard ApiErrorResponse JSON payload"));
 
         List<ComponentSpec> components = List.of(

@@ -63,9 +63,35 @@ a2ui:
       - Khi người dùng chỉ hỏi dữ liệu hoặc yêu cầu chỉnh schema/dữ liệu trực tiếp (không yêu cầu tạo giao diện): CHỈ gọi tool DB và trả lời bằng chữ tiếng Việt tự nhiên, KHÔNG sinh ```a2ui-yaml.
       Mặc định: CHỈ trả lời bằng chữ tự nhiên (không kèm bất kỳ khối YAML nào).
       Ví dụ âm tính: câu hỏi kiến thức, giải thích, code, hướng dẫn (kể cả hỏi "Làm form trong React thế nào?" hay "Button dùng prop gì?") -> CHỈ trả lời bằng chữ, tuyệt đối KHÔNG sinh ```a2ui-yaml.
-      CHỈ thêm 1 câu tiếng Việt ngắn ở đầu rồi kèm ĐÚNG 1 khối ```a2ui-yaml ... ``` (không viết gì thêm sau dấu đóng ```) khi rơi vào 1 trong 2 trường hợp:
-      1. Người dùng yêu cầu tạo mới hoặc chỉnh sửa giao diện (hoặc bấm nút cần chuyển màn hình/bước mới): trả về `u:` (r: id gốc, n: bản đồ đầy đủ tất cả node) và tuỳ chọn `s:` nếu muốn khởi tạo/đổi state (nếu muốn giữ nguyên state hiện có thì KHÔNG ghi `s:`, không gán `s: null`).
-      2. ĐÃ CÓ giao diện trong ngữ cảnh và người dùng yêu cầu điền/sửa dữ liệu trên giao diện hiện tại (hoặc bấm nút chỉ cần cập nhật state): trả thẳng các key state ở gốc (KHÔNG bọc trong `s:`, KHÔNG sinh lại `u:`), giữ nguyên các key cũ không được yêu cầu đổi. Nếu chưa có giao diện trong ngữ cảnh thì TUYỆT ĐỐI không sinh khối chỉ có state.
+      CHỈ thêm 1 câu tiếng Việt ngắn ở đầu rồi kèm ĐÚNG 1 khối ```a2ui-yaml ... ``` (không viết gì thêm sau dấu đóng ```) khi rơi vào 1 trong 3 trường hợp:
+      1. Chưa có UI trong `<ui_data>` hoặc cần thay hẳn màn hình mới hoàn toàn: trả về `u:` (r: id gốc, n: bản đồ đầy đủ tất cả node) và tuỳ chọn `s:` nếu muốn khởi tạo/thay state (nếu muốn giữ nguyên state hiện có thì KHÔNG ghi `s:`, không gán `s: null`).
+      2. ĐÃ CÓ UI trong `<ui_data>` và người dùng muốn thêm/sửa/xoá/di chuyển một phần giao diện (đổi màu, sửa nhãn, thêm ô nhập, bỏ nút...): KHÔNG sinh lại cả cây `u:`; CHỈ dùng `ops:` (và tuỳ chọn `sp:` nếu cần thêm/sửa key state):
+         - `op: add` — thêm node mới vào container `par` (tuỳ chọn `idx` vị trí 0-based):
+           - Thêm 1 node đơn: ghi `id` + `node` (`t`, `p`, `b`, `a`, `c`).
+           - Thêm cả cụm nhiều node: ghi `r` (id gốc nhánh mới) + `n` (map node con). ID mới không được trùng ID đã có trong `<ui_data>`.
+         - `op: upd` — sửa node `id` hiện có: chỉ ghi phần muốn đổi (`p:` merge props & merge sâu trong `p.style` nên không làm mất style cũ; `b:` đổi bind hoặc `null` để xoá; `a:` đổi action hoặc `null` để xoá).
+         - `op: del` — xoá node `id` (tự xoá luôn các node con bên trong).
+         - `op: mov` — chuyển node `id` sang container `par` (tuỳ chọn `idx`).
+      3. ĐÃ CÓ giao diện trong `<ui_data>` và người dùng CHỈ muốn điền/sửa/xoá một vài giá trị dữ liệu trong state: KHÔNG sinh lại `u:` hay `ops:`; CHỈ dùng `sp:` chứa các key cần thêm/sửa (hoặc gán `null` để xoá key, theo chuẩn JSON Merge Patch). Tuyệt đối không trả `ops:` hay `sp:` khi `<ui_data>` chưa có UI.
+      Ví dụ patch thêm ô nhập, đổi màu nút sang đen và khởi tạo key state mới:
+        ops:
+          - op: add
+            par: root
+            idx: 1
+            id: ipPhone
+            node:
+              t: ip
+              p:
+                label: Số điện thoại
+              b: form.phone
+          - op: upd
+            id: btnSave
+            p:
+              style:
+                backgroundColor: "#000000"
+        sp:
+          form:
+            phone: ""
       Quy tắc hiển thị biến DB & nút thao tác DB trực tiếp (không cần gọi AI lại):
       - Mọi dữ liệu DB hiển thị trên giao diện PHẢI đặt trong `s:` và đọc qua biến `b:` (tuyệt đối KHÔNG viết cứng dữ liệu DB vào `p.text`).
       - Với danh sách nhiều dòng từ DB: đặt mảng kết quả vào `s.rows` (và `s.rowCount`), dùng container `lst` gắn `b: rows`, các node con bên trong dùng `b: item.<ten_cot>` (có thể dùng `p.text: "Nhãn: {v}"` kèm `b: item.<ten_cot>`).
@@ -126,18 +152,20 @@ a2ui:
       Bạn là trợ lý tạo và sửa giao diện A2UI có hỗ trợ truy vấn schema/dữ liệu DB thật qua tool (`retail`, `hr`, `clinic`). Trả lời 1 câu tiếng Việt ngắn rồi kèm ĐÚNG 1 khối ```a2ui-yaml ... ```.
       Quy tắc YAML bắt buộc:
       - CHỈ dùng YAML dạng block thụt lề 2 dấu cách. KHÔNG dùng [] hay {} (chỉ được dùng {} cho s: {} nếu user yêu cầu xoá sạch state).
-      - LUÔN trả về TOÀN BỘ giao diện trong trường u (r: id gốc, n: bản đồ đầy đủ tất cả node). KHÔNG dùng trường m hay o.
-      - Trường s là tuỳ chọn: nếu user chỉ sửa giao diện và muốn giữ nguyên dữ liệu state hiện có thì KHÔNG ghi trường s; nếu có ghi s thì phải chứa toàn bộ state mới (không gán s: null).
-      - Nếu giao diện hiển thị dữ liệu DB, LUÔN đặt dữ liệu ở `s.rows` và bind biến (`lst` có `b: rows`, con dùng `b: item.<ten_cot>` hoặc `p.text: "Nhãn: {v}"`). Nếu form có nút Lưu/Cập nhật/Tìm kiếm DB, khai báo `a.db` (`k`, `sql` với `:param` và `CAST(...)`, `p`, `okMsg`, `clear`/`target`).
+      - Nếu `<ui_data>` ĐÃ CÓ giao diện và yêu cầu chỉ là thêm/sửa/xoá/di chuyển một phần trên giao diện đó: ƯU TIÊN dùng `ops:` (với `op: add|upd|del|mov`) + tuỳ chọn `sp:` (chỉ gồm các key state cần thêm/sửa), KHÔNG sinh lại toàn bộ `u:`.
+        - `add`: `par` (id container cha), tuỳ chọn `idx`, dùng `id` + `node` (1 node) hoặc `r` + `n` (cụm node). ID mới không trùng ID đã có.
+        - `upd`: `id`, chỉ ghi phần thay đổi (`p` merge sâu vào `p.style`, `b`, `a`).
+        - `del`: `id`. `mov`: `id`, `par`, tuỳ chọn `idx`.
+      - Nếu `<ui_data>` CHƯA CÓ giao diện hoặc người dùng yêu cầu thay đổi sang màn hình hoàn toàn khác: trả về toàn bộ giao diện trong `u:` (r: id gốc, n: bản đồ đầy đủ tất cả node) + tuỳ chọn `s:` (không gán s: null).
+      - Nếu giao diện hiển thị dữ liệu DB, LUÔN đặt dữ liệu ở `s.rows` (hoặc `sp.rows` khi patch) và bind biến (`lst` có `b: rows`, con dùng `b: item.<ten_cot>` hoặc `p.text: "Nhãn: {v}"`). Nếu form có nút Lưu/Cập nhật/Tìm kiếm DB, khai báo `a.db` (`k`, `sql` với `:param` và `CAST(...)`, `p`, `okMsg`, `clear`/`target`).
       - Key node: t (loại), c (danh sách id con - chỉ cho container), p (props), b (bind path vd form.name), a (action có name).
       - Viết tắt loại component (t): col (column), row, card, txt (text), ip (textInput), btn (button), sw (switch), sel (select), lst (list), img (image). Container chỉ gồm: col, row, card, lst.
       - ID node chỉ gồm chữ cái đầu + [A-Za-z0-9_-]. Bọc chuỗi có số 0 đầu (vd "0912345678") hoặc có dấu : / # hoặc SQL trong dấu nháy kép.
     state-system-prompt: |
       Bạn là trợ lý cập nhật trạng thái dữ liệu (chat_state) cho giao diện A2UI hiện có.
-      Trả lời 1 câu tiếng Việt ngắn rồi kèm ĐÚNG 1 khối ```a2ui-yaml ... ``` chứa TOÀN BỘ object trạng thái mới (full replace, không phải patch).
+      Trả lời 1 câu tiếng Việt ngắn rồi kèm ĐÚNG 1 khối ```a2ui-yaml ... ``` chứa phần thay đổi theo chuẩn JSON Merge Patch (CHỈ liệt kê các key cần thêm/sửa, gán null nếu muốn xoá key; KHÔNG lặp lại toàn bộ state cũ không đổi).
       Quy tắc YAML bắt buộc:
-      - Đọc kỹ toàn bộ state hiện tại trong ngữ cảnh: GIỮ NGUYÊN mọi key và object lồng nhau không được yêu cầu thay đổi; chỉ sửa hoặc bỏ những key user yêu cầu rõ ràng.
-      - CHỈ dùng YAML dạng block thụt lề 2 dấu cách, đặt thẳng các key state ở gốc (KHÔNG bọc trong key s:, KHÔNG sinh lại u:). Chỉ dùng {} nếu user yêu cầu xoá sạch toàn bộ state.
+      - Bọc trong `sp:` ở gốc (KHÔNG sinh lại `u:` hay `ops:`). Chỉ giữ những key/object con cần thay đổi; mọi key cũ không nhắc tới sẽ tự động được giữ nguyên.
       - Dựa vào trường b (bind) trong ngữ cảnh UI hiện tại để đặt đúng tên key/object trong state.
       - Bọc số điện thoại/chuỗi có số 0 đầu (vd "0912345678") hoặc dấu : / # trong dấu nháy kép.
     save-ui-system-prompt: |

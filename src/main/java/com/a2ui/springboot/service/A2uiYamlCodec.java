@@ -1,5 +1,6 @@
 package com.a2ui.springboot.service;
 
+import com.a2ui.springboot.service.UiPatcher.UiPatchOp;
 import java.math.BigInteger;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -88,19 +89,40 @@ public class A2uiYamlCodec {
     }
 
     /**
-     * Decoded YAML payload from an {@code AUTO} turn, representing either a UI replacement block
-     * ({@code uiBlock != null}) or a state-only replacement ({@code fullState != null}).
+     * Decoded incremental UI patch block ({@code ops} + optional {@code sp} state merge patch).
      *
-     * @param uiBlock decoded UI block when the YAML root declares {@code u}, else {@code null}
-     * @param fullState decoded full state object when the YAML is state-only, else {@code null}
+     * @param ops ordered UI patch operations ready for {@link UiPatcher}
+     * @param statePatchPresent {@code true} if {@code sp} (or {@code s}) was included
+     * @param statePatch RFC 7386 JSON Merge Patch object when {@code statePatchPresent} is {@code true}
+     */
+    public record DecodedUiPatchBlock(
+            List<UiPatchOp> ops,
+            boolean statePatchPresent,
+            ObjectNode statePatch) {
+    }
+
+    /**
+     * Decoded YAML payload from an {@code AUTO} or {@code /edit-ui} turn, representing either a full
+     * UI replacement ({@code uiBlock != null}), an incremental UI patch ({@code uiPatchBlock != null}),
+     * or a state-only merge patch ({@code statePatch != null}).
+     *
+     * @param uiBlock decoded full UI block when the YAML root declares {@code u}, else {@code null}
+     * @param uiPatchBlock decoded UI patch block when the YAML root declares {@code ops}, else {@code null}
+     * @param statePatch decoded state merge patch when the YAML is state-only, else {@code null}
      */
     public record DecodedAutoBlock(
             DecodedUiBlock uiBlock,
-            ObjectNode fullState) {
+            DecodedUiPatchBlock uiPatchBlock,
+            ObjectNode statePatch) {
 
-        /** Returns {@code true} if the payload defines a UI layout ({@code u:}). */
+        /** Returns {@code true} if the payload defines a full UI layout ({@code u:}). */
         public boolean isUi() {
             return uiBlock != null;
+        }
+
+        /** Returns {@code true} if the payload defines incremental UI operations ({@code ops:}). */
+        public boolean isUiPatch() {
+            return uiPatchBlock != null;
         }
     }
 
@@ -198,20 +220,50 @@ public class A2uiYamlCodec {
     }
 
     /**
-     * Decodes a compact {@code AUTO} YAML block in a single parse pass, dispatching between a UI
-     * block (when root declares {@code u:}) and a state-only replacement object.
+     * Decodes a compact {@code /edit-ui} YAML block supporting either a full UI replacement
+     * ({@code u:} + optional {@code s:}) or an incremental UI patch ({@code ops:} + optional {@code sp:}).
      *
      * @param yamlText raw YAML content from inside {@code ```a2ui-yaml}
-     * @return decoded UI or state payload
+     * @return decoded full UI block or incremental UI patch block
+     * @throws CodecException if YAML syntax, allowed keys, or patch structure rules are violated
+     */
+    public DecodedAutoBlock decodeEditUiBlock(String yamlText) {
+        JsonNode rootNode = parseStrictYaml(yamlText);
+        ObjectNode root = requireObject(rootNode, "root", Set.of());
+        if (root.has("u")) {
+            return new DecodedAutoBlock(decodeUiFromRoot(root), null, null);
+        }
+        if (root.has("ops")) {
+            return new DecodedAutoBlock(null, decodeUiPatchFromRoot(root), null);
+        }
+        throw new CodecException("Khối /edit-ui phải chứa trường u (tạo/thay toàn bộ) hoặc ops (sửa từng phần)");
+    }
+
+    /**
+     * Decodes a compact {@code AUTO} YAML block in a single parse pass, dispatching between a full
+     * UI block ({@code u:}), an incremental UI patch ({@code ops:}), or a state merge patch
+     * ({@code sp:} or direct root state keys).
+     *
+     * @param yamlText raw YAML content from inside {@code ```a2ui-yaml}
+     * @return decoded UI, UI patch, or state patch payload
      * @throws CodecException if YAML syntax or schema rules are violated
      */
     public DecodedAutoBlock decodeAutoBlock(String yamlText) {
         JsonNode rootNode = parseStrictYaml(yamlText);
         ObjectNode root = requireObject(rootNode, "root", Set.of());
         if (root.has("u")) {
-            return new DecodedAutoBlock(decodeUiFromRoot(root), null);
+            return new DecodedAutoBlock(decodeUiFromRoot(root), null, null);
         }
-        return new DecodedAutoBlock(null, root);
+        if (root.has("ops")) {
+            return new DecodedAutoBlock(null, decodeUiPatchFromRoot(root), null);
+        }
+        if (root.size() == 1 && root.has("sp")) {
+            if (root.get("sp").isNull()) {
+                throw new CodecException("Trường sp không được là null");
+            }
+            return new DecodedAutoBlock(null, null, requireObject(root.get("sp"), "sp", Set.of()));
+        }
+        return new DecodedAutoBlock(null, null, root);
     }
 
     /**
@@ -287,6 +339,118 @@ public class A2uiYamlCodec {
         return new DecodedUiBlock(canonicalUi, statePresent, state);
     }
 
+    private DecodedUiPatchBlock decodeUiPatchFromRoot(ObjectNode root) {
+        requireObject(root, "root", Set.of("ops", "sp", "s"));
+        if (root.has("sp") && root.has("s")) {
+            throw new CodecException("Chỉ dùng sp (hoặc s), không dùng cả hai cùng lúc");
+        }
+
+        JsonNode rawOps = root.get("ops");
+        if (!(rawOps instanceof ArrayNode opsArray) || opsArray.isEmpty()) {
+            throw new CodecException("Trường ops phải là danh sách thao tác không rỗng");
+        }
+
+        java.util.List<UiPatchOp> ops = new java.util.ArrayList<>(opsArray.size());
+        for (int i = 0; i < opsArray.size(); i++) {
+            ops.add(decodeSinglePatchOp(opsArray.get(i), "ops[" + i + "]"));
+        }
+
+        boolean statePatchPresent = root.has("sp") || root.has("s");
+        ObjectNode statePatch = null;
+        if (statePatchPresent) {
+            String key = root.has("sp") ? "sp" : "s";
+            if (root.get(key).isNull()) {
+                throw new CodecException("Trường " + key + " không được là null");
+            }
+            statePatch = requireObject(root.get(key), key, Set.of());
+        }
+
+        return new DecodedUiPatchBlock(List.copyOf(ops), statePatchPresent, statePatch);
+    }
+
+    private UiPatchOp decodeSinglePatchOp(JsonNode rawOp, String path) {
+        ObjectNode obj = requireObject(rawOp, path, Set.of());
+        String kind = requireString(obj, "op", path);
+        return switch (kind) {
+            case "add" -> {
+                requireObject(obj, path, Set.of("op", "par", "idx", "id", "node", "r", "n"));
+                String parentId = requireString(obj, "par", path);
+                Integer index = optionalNonNegativeInt(obj, "idx", path);
+                if (obj.has("id")) {
+                    if (obj.has("r") || obj.has("n")) {
+                        throw new CodecException(path + " cho op=add chỉ dùng (id + node) hoặc (r + n)");
+                    }
+                    String singleId = requireString(obj, "id", path);
+                    if (!obj.has("node") || obj.get("node").isNull()) {
+                        throw new CodecException(path + " cho op=add cần trường node");
+                    }
+                    ObjectNode canonicalSingle = decodeNode(obj.get("node"), path + ".node");
+                    yield new UiPatchOp(
+                            "add", parentId, index, null, singleId, Map.of(singleId, canonicalSingle),
+                            null, false, null, false, null);
+                }
+                if (obj.has("r")) {
+                    String subtreeRoot = requireString(obj, "r", path);
+                    ObjectNode rawNodes = requireObject(obj.get("n"), path + ".n", Set.of());
+                    Map<String, ObjectNode> decodedNodes = new LinkedHashMap<>();
+                    for (Map.Entry<String, JsonNode> entry : rawNodes.properties()) {
+                        decodedNodes.put(
+                                entry.getKey(),
+                                decodeNode(entry.getValue(), path + ".n." + entry.getKey()));
+                    }
+                    yield new UiPatchOp(
+                            "add", parentId, index, null, subtreeRoot, Map.copyOf(decodedNodes),
+                            null, false, null, false, null);
+                }
+                throw new CodecException(path + " cho op=add cần (id + node) hoặc (r + n)");
+            }
+            case "upd" -> {
+                requireObject(obj, path, Set.of("op", "id", "p", "b", "a"));
+                String targetId = requireString(obj, "id", path);
+                ObjectNode props = null;
+                if (obj.has("p")) {
+                    if (obj.get("p").isNull()) {
+                        throw new CodecException(path + ".p không được là null");
+                    }
+                    props = requireObject(obj.get("p"), path + ".p", Set.of());
+                }
+                boolean bindPresent = obj.has("b");
+                String bind = null;
+                if (bindPresent && !obj.get("b").isNull()) {
+                    bind = requireString(obj, "b", path);
+                }
+                boolean actionPresent = obj.has("a");
+                ObjectNode action = null;
+                if (actionPresent && !obj.get("a").isNull()) {
+                    action = requireObject(obj.get("a"), path + ".a", Set.of());
+                }
+                if (props == null && !bindPresent && !actionPresent) {
+                    throw new CodecException(path + " cho op=upd cần ít nhất p, b hoặc a");
+                }
+                yield new UiPatchOp(
+                        "upd", null, null, targetId, null, null,
+                        props, bindPresent, bind, actionPresent, action);
+            }
+            case "del" -> {
+                requireObject(obj, path, Set.of("op", "id"));
+                String targetId = requireString(obj, "id", path);
+                yield new UiPatchOp(
+                        "del", null, null, targetId, null, null,
+                        null, false, null, false, null);
+            }
+            case "mov" -> {
+                requireObject(obj, path, Set.of("op", "id", "par", "idx"));
+                String targetId = requireString(obj, "id", path);
+                String parentId = requireString(obj, "par", path);
+                Integer index = optionalNonNegativeInt(obj, "idx", path);
+                yield new UiPatchOp(
+                        "mov", parentId, index, targetId, null, null,
+                        null, false, null, false, null);
+            }
+            default -> throw new CodecException(path + ".op chỉ hỗ trợ: add, upd, del, mov");
+        };
+    }
+
     private ObjectNode decodeCanonicalUi(JsonNode uNode) {
         ObjectNode u = requireObject(uNode, "u", Set.of("r", "n"));
         String rootId = requireString(u, "r", "u");
@@ -301,6 +465,26 @@ public class A2uiYamlCodec {
             canonicalNodes.set(entry.getKey(), decodeNode(entry.getValue(), "u.n." + entry.getKey()));
         }
         return canonicalUi;
+    }
+
+    /**
+     * Decodes a compact {@code /edit-state} YAML block into an RFC 7386 JSON Merge Patch object.
+     * Supports an explicit {@code sp:} wrapper or direct top-level state keys.
+     *
+     * @param yamlText raw YAML content representing the state merge patch
+     * @return JSON Merge Patch object ready for {@link UiValidator#validateStateObject(JsonNode)}
+     * @throws CodecException if YAML syntax is invalid or the root is not a YAML mapping
+     */
+    public ObjectNode decodeStatePatch(String yamlText) {
+        JsonNode rootNode = parseStrictYaml(yamlText);
+        ObjectNode root = requireObject(rootNode, "state", Set.of());
+        if (root.size() == 1 && root.has("sp")) {
+            if (root.get("sp").isNull()) {
+                throw new CodecException("Trường sp không được là null");
+            }
+            return requireObject(root.get("sp"), "sp", Set.of());
+        }
+        return root;
     }
 
     /**
@@ -464,6 +648,21 @@ public class A2uiYamlCodec {
             throw new CodecException(path + "." + key + " phải là chuỗi không rỗng");
         }
         return val.asString();
+    }
+
+    private static Integer optionalNonNegativeInt(ObjectNode obj, String key, String path) {
+        if (!obj.has(key) || obj.get(key).isNull()) {
+            return null;
+        }
+        JsonNode val = obj.get(key);
+        if (!val.isIntegralNumber()) {
+            throw new CodecException(path + "." + key + " phải là số nguyên không âm");
+        }
+        int num = val.asInt();
+        if (num < 0) {
+            throw new CodecException(path + "." + key + " không được âm");
+        }
+        return num;
     }
 
     private static void copyIfPresent(ObjectNode from, String shortKey, ObjectNode to, String fullKey) {

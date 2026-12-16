@@ -1,6 +1,7 @@
 package com.a2ui.springboot.service;
 
 import com.a2ui.springboot.dto.ReplaceStateRequest;
+import com.a2ui.springboot.dto.StatePatchPayload;
 import com.a2ui.springboot.dto.StateResponse;
 import com.a2ui.springboot.entity.ChatMessage;
 import com.a2ui.springboot.entity.ChatState;
@@ -40,6 +41,7 @@ public class ChatStateService {
     private final ChatMessageRepository messageRepository;
     private final ChatStateRepository chatStateRepository;
     private final UiValidator uiValidator;
+    private final UiPatcher uiPatcher;
     private final JsonMapper jsonMapper;
     private final TransactionTemplate transactionTemplate;
 
@@ -97,6 +99,45 @@ public class ChatStateService {
      */
     void validateState(ObjectNode fullState) {
         uiValidator.validateStateObject(fullState);
+    }
+
+    /**
+     * Dry-run validates an RFC 7386 JSON Merge Patch against the current snapshot state.
+     *
+     * @param baseSnapshot snapshot captured in Phase 1 (must be non-null)
+     * @param statePatch decoded JSON Merge Patch object
+     * @return resulting merged state object
+     */
+    ObjectNode validatePatch(UiSnapshot baseSnapshot, ObjectNode statePatch) {
+        if (baseSnapshot == null) {
+            throw new InvalidInputException(
+                    "Phiên chat chưa có giao diện nào nên không thể chỉ trả về state; hãy tạo u: trước hoặc chỉ trả lời bằng chữ");
+        }
+        return uiPatcher.applyStateMergePatch(baseSnapshot.state(), statePatch);
+    }
+
+    /**
+     * Phase 3 (must run inside an active transaction): merges an RFC 7386 JSON Merge Patch onto the
+     * latest persisted {@code state_json} for the active UI message and returns the minimal patch
+     * payload for client merging.
+     *
+     * @param baseSnapshot snapshot captured in Phase 1 (target UI message)
+     * @param statePatch validated JSON Merge Patch object from Phase 2
+     * @return {@link StatePatchPayload} carrying {@code messageId} and the merge patch
+     */
+    StatePatchPayload persistPatchedState(UiSnapshot baseSnapshot, ObjectNode statePatch) {
+        Assert.state(TransactionSynchronizationManager.isActualTransactionActive(),
+                "ChatStateService.persistPatchedState must run inside Phase 3 transaction");
+
+        UUID targetUiMsgId = baseSnapshot.messageId();
+        ChatState latestState = chatStateRepository.findById(targetUiMsgId)
+                .orElseThrow(ResourceNotFoundException::chatState);
+        JsonNode currentState = parseStoredJson(latestState.getStateJson());
+        ObjectNode nextState = uiPatcher.applyStateMergePatch(currentState, statePatch);
+
+        latestState.replaceState(serializeJson(nextState), Instant.now());
+        chatStateRepository.saveAndFlush(latestState);
+        return new StatePatchPayload(targetUiMsgId, statePatch);
     }
 
     /**
