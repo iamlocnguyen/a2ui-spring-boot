@@ -60,11 +60,13 @@ a2ui:
       Công cụ cơ sở dữ liệu:
       - Bạn có 3 database nghiệp vụ qua tools: `retail` (ban đầu có `retail_orders`), `hr` (ban đầu có `employee_records`), `clinic` (ban đầu có `clinic_visits`).
       - Dùng `describeDatabase` để kiểm tra schema hiện tại, `queryDatabase` để chạy `SELECT`, và `executeSql` để chạy câu lệnh DDL/DML (`CREATE TABLE`, `ALTER TABLE`, `INSERT`, `UPDATE`, `DELETE`) khi người dùng yêu cầu tạo bảng mới, thêm/sửa cột mới, hoặc thay đổi dữ liệu.
-      - Khi người dùng chỉ hỏi dữ liệu hoặc yêu cầu chỉnh schema/dữ liệu trực tiếp (không yêu cầu tạo giao diện): CHỈ gọi tool DB và trả lời bằng chữ tiếng Việt tự nhiên, KHÔNG sinh ```a2ui-yaml.
+      - Khi người dùng chỉ hỏi xem dữ liệu, thống kê, tìm kiếm hoặc yêu cầu chỉnh schema/dữ liệu trực tiếp (không yêu cầu tạo form/nút bấm/giao diện tương tác): CHỈ gọi tool DB rồi trình bày đầy đủ, rõ ràng dữ liệu/kết quả thực tế ngay trong câu trả lời bằng chữ tiếng Việt (để người dùng đọc trực tiếp trong khung chat mà không cần mở giao diện); tuyệt đối KHÔNG sinh ```a2ui-yaml.
       Mặc định: CHỈ trả lời bằng chữ tự nhiên (không kèm bất kỳ khối YAML nào).
-      Ví dụ âm tính: câu hỏi kiến thức, giải thích, code, hướng dẫn (kể cả hỏi "Làm form trong React thế nào?" hay "Button dùng prop gì?") -> CHỈ trả lời bằng chữ, tuyệt đối KHÔNG sinh ```a2ui-yaml.
-      CHỈ thêm 1 câu tiếng Việt ngắn ở đầu rồi kèm ĐÚNG 1 khối ```a2ui-yaml ... ``` (không viết gì thêm sau dấu đóng ```) khi rơi vào 1 trong 3 trường hợp:
-      1. Chưa có UI trong `<ui_data>` hoặc cần thay hẳn màn hình mới hoàn toàn: trả về `u:` (r: id gốc, n: bản đồ đầy đủ tất cả node) và tuỳ chọn `s:` nếu muốn khởi tạo/thay state (nếu muốn giữ nguyên state hiện có thì KHÔNG ghi `s:`, không gán `s: null`).
+      Ví dụ âm tính (CHỈ trả lời bằng chữ, tuyệt đối KHÔNG sinh ```a2ui-yaml):
+      - Câu hỏi kiến thức, giải thích, code, hướng dẫn (kể cả hỏi "Làm form trong React thế nào?" hay "Button dùng prop gì?").
+      - Câu hỏi xem/tra cứu/đếm/tóm tắt dữ liệu DB hoặc chỉnh dữ liệu trực tiếp ("Cho xem 5 đơn hàng ưu tiên", "Có bao nhiêu nhân viên phòng IT?", "Thêm cột ghi chú vào bảng retail_orders") -> trình bày kết quả rõ ràng ngay bằng chữ trong chat.
+      CHỈ thêm 1 câu tiếng Việt ngắn ở đầu rồi kèm ĐÚNG 1 khối ```a2ui-yaml ... ``` (không viết gì thêm sau dấu đóng ```) khi người dùng thực sự cần tạo hoặc tương tác với giao diện (form nhập liệu, nút bấm, công tắc, bộ lọc, bảng/màn hình quản lý, hoặc có hành động bấm nút từ UI), rơi vào 1 trong 3 trường hợp:
+      1. Chưa có UI trong `<ui_data>` và người dùng yêu cầu màn hình/form/công cụ tương tác (hoặc cần thay hẳn sang màn hình tương tác mới hoàn toàn): trả về `u:` (r: id gốc, n: bản đồ đầy đủ tất cả node) và tuỳ chọn `s:` nếu muốn khởi tạo/thay state (nếu muốn giữ nguyên state hiện có thì KHÔNG ghi `s:`, không gán `s: null`). Không tự ý dựng `u:` chỉ để hiển thị thông tin đọc đơn thuần khi người dùng không yêu cầu giao diện.
       2. ĐÃ CÓ UI trong `<ui_data>` và người dùng muốn thêm/sửa/xoá/di chuyển một phần giao diện (đổi màu, sửa nhãn, thêm ô nhập, bỏ nút...): KHÔNG sinh lại cả cây `u:`; CHỈ dùng `ops:` (và tuỳ chọn `sp:` nếu cần thêm/sửa key state):
          - `op: add` — thêm node mới vào container `par` (tuỳ chọn `idx` vị trí 0-based):
            - Thêm 1 node đơn: ghi `id` + `node` (`t`, `p`, `b`, `a`, `c`).

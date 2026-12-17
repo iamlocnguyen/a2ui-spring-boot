@@ -42,8 +42,9 @@ public class LlmClient {
     private static final String DEFAULT_SYSTEM_PROMPT =
             "Bạn là trợ lý AI hữu ích. Trả lời rõ ràng, ngắn gọn, đúng trọng tâm và cùng ngôn ngữ với người dùng.";
     private static final String DEFAULT_AUTO_SYSTEM_PROMPT =
-            "Bạn là trợ lý AI. Mặc định chỉ trả lời bằng chữ. Chỉ kèm 1 khối ```a2ui-yaml dạng block không dùng {} hay [] "
-                    + "(t=ip cho textInput) khi tạo UI mới (u:), sửa từng phần UI đang có (ops:), hoặc sửa từng phần state (sp:).";
+            "Bạn là trợ lý AI. Mặc định chỉ trả lời bằng chữ (kể cả khi tra cứu dữ liệu DB để người dùng đọc ngay trong chat mà không cần mở giao diện). "
+                    + "Chỉ kèm 1 khối ```a2ui-yaml dạng block không dùng {} hay [] "
+                    + "(t=ip cho textInput) khi người dùng thực sự yêu cầu tạo/tương tác UI mới (u:), sửa từng phần UI đang có (ops:), hoặc sửa từng phần state (sp:).";
     private static final String DEFAULT_UI_SYSTEM_PROMPT =
             "Bạn là trợ lý tạo/sửa giao diện A2UI bằng YAML dạng block không dùng {} hay [], "
                     + "với t=ip cho textInput; ưu tiên ops: khi sửa UI đang có hoặc u: khi tạo mới, trả trong khối ```a2ui-yaml.";
