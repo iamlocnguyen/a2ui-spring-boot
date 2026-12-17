@@ -1,6 +1,5 @@
 package com.a2ui.springboot.service;
 
-import com.a2ui.springboot.controller.A2uiCatalogController;
 import com.a2ui.springboot.dto.SendMessageRequest;
 import com.a2ui.springboot.dto.SendMessageResponse;
 import com.a2ui.springboot.exception.ApiErrorResponse;
@@ -306,9 +305,7 @@ public class ChatStreamService {
     private static void emitPersistedUiEvents(SafeSseSink sink, SendMessageResponse response) {
         if (response.ui() != null) {
             UUID surfaceId = response.ui().messageId();
-            sink.send("createSurface", Map.of(
-                    "surfaceId", surfaceId,
-                    "catalogId", A2uiCatalogController.CATALOG_ID));
+            sink.send("createSurface", Map.of("surfaceId", surfaceId));
             sink.send("updateComponents", Map.of(
                     "surfaceId", surfaceId,
                     "ui", response.ui()));

@@ -4,11 +4,11 @@
 
 - `A2uiSpringBootApplication.java`: Entrypoint + bean fallback khi chưa cấu hình `A2UI_LLM_API_KEY`.
 - `config/`: `WebConfig` (CORS `/api/**`), `ChatUiSchemaInitializer` (FK `ON DELETE CASCADE` idempotent).
-- `controller/`: `ChatController` (`/api/chat-sessions`), `ChatUiController` (`/ui`, `/state`), `A2uiCatalogController` (`/api/a2ui/catalog`).
+- `controller/`: `ChatController` (`/api/chat-sessions`), `ChatUiController` (`/ui`, `/state`).
 - `service/`: `ChatService`, `ChatStreamService`, `ChatUiService`, `ChatStateService`, `LlmClient`, `A2uiYamlCodec`, `FenceSplitter`, `UiValidator`, `ReactUiConverter`.
 - `repository/`: `ChatSessionRepository`, `ChatMessageRepository`, `ChatUiRepository`, `ChatStateRepository`.
 - `entity/`: `ChatSession`, `ChatMessage`, `ChatUi`, `ChatState`, `MessageRole`.
-- `dto/`: Java `record` DTOs (`CreateSessionRequest`, `SendMessageRequest`, `UiActionRequest`, `SendMessageResponse`, `SessionResponse`, `MessageResponse`, `UiResponse`, `StateResponse`, `ReplaceUiRequest`, `ReplaceStateRequest`, `A2uiCatalogResponse`).
+- `dto/`: Java `record` DTOs (`CreateSessionRequest`, `SendMessageRequest`, `UiActionRequest`, `SendMessageResponse`, `SessionResponse`, `MessageResponse`, `UiResponse`, `StateResponse`, `ReplaceUiRequest`, `ReplaceStateRequest`).
 - `exception/`: `ErrorCode`, `AppException`, `ResourceNotFoundException`, `InvalidInputException`, `ApiErrorResponse`, `GlobalExceptionHandler`.
 
 ## API chính
@@ -19,7 +19,6 @@
 - `POST /api/chat-sessions/{sessionId}/messages/stream` (SSE `text/event-stream`: `userMessage`, `delta`, `status`, `createSurface`, `updateComponents`, `updateDataModel`, `done`, `error`)
 - `GET/PUT /api/chat-sessions/{sessionId}/messages/{messageId}/ui`
 - `GET/PUT /api/chat-sessions/{sessionId}/messages/{messageId}/state`
-- `GET /api/a2ui/catalog`
 
 ## Biên dịch bằng môi trường cô lập (`..\env\`)
 
